@@ -201,7 +201,6 @@ leader election falls back to HA values. Harmless.
 ## Scope
 
 Stage 1 (dual kubeconfig APIs) and stage 2 (operand-namespace
-parameterization with the identity-literal split) are included here. The
-operand is still deployed as an in-cluster workload on the deployment API;
-HyperShift control-plane placement (off-cluster bridge, provided TLS,
-scheduling inputs) is tracked separately.
+parameterization with the identity-literal split) are included here, plus
+the [control-plane placement mode](control-plane-placement.md) that builds
+on them. The HyperShift CPO component itself is a different repo.
