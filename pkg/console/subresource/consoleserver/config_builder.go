@@ -81,6 +81,7 @@ type ConsoleServerCLIConfigBuilder struct {
 	oidcIssuerURL                     string
 	oidcOCLoginCommand                string
 	authType                          string
+	oauthClientSecretMissing          bool
 	sessionEncryptionFile             string
 	sessionAuthenticationFile         string
 	previousSessionEncryptionFile     string

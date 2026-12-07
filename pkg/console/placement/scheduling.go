@@ -49,10 +49,15 @@ const (
 	SchedulingConfigMapName = "console-scheduling"
 	schedulingConfigMapKey  = "scheduling"
 
-	// defaults for the sidecar parameterization; the experiment shapes
+	// defaults for the sidecar volume sources
 	defaultKonnectivityKubeconfigSecret = "service-network-admin-kubeconfig"
 	defaultKonnectivityProxyCertSecret  = "konnectivity-client"
 	defaultKonnectivityProxyCAConfigMap = "konnectivity-ca-bundle"
+
+	// defaultKonnectivityCommand is the sidecar command a real HCP's CPO
+	// image serves; the rig's fake-konnectivity stand-in accepts the same
+	// invocation.
+	defaultKonnectivityCommand = "/usr/bin/control-plane-operator konnectivity-socks5-proxy run --prefer-ipv4=true"
 )
 
 // Scheduling is the operand scheduling and sidecar input for placement
@@ -61,9 +66,12 @@ const (
 // Infrastructure CR, master node selector and tolerations), which is
 // meaningless for a management-cluster workload.
 type Scheduling struct {
-	// Replicas defaults to 2. Multi-replica is safe: the bridge reloads
-	// sessions from the refresh-token cookie and POD_NAME makes session
-	// cookies pod-specific.
+	// Replicas defaults to 1, the safe default: without upstream
+	// session-resilience work (the OIDC refresh-token approach is still an
+	// open draft, openshift/console#17420) a request load-balanced to a
+	// replica without the in-memory session forces a re-login. Multi-replica
+	// also needs POD_NAME (already injected) for pod-specific session
+	// cookies; set replicas explicitly once session resilience lands.
 	Replicas *int32 `json:"replicas,omitempty"`
 	// PriorityClassName defaults to hypershift-control-plane.
 	PriorityClassName string `json:"priorityClassName,omitempty"`
@@ -75,6 +83,24 @@ type Scheduling struct {
 	// PodLabels are merged onto the pod template (the required
 	// request-serving-component label is always applied and wins).
 	PodLabels map[string]string `json:"podLabels,omitempty"`
+	// KubeAPIServerEndpoint is the guest kube-apiserver endpoint the
+	// off-cluster bridge dials (host:port). Defaults to the in-namespace
+	// HCP service, kube-apiserver.<operand-namespace>.svc:6443; set it when
+	// the guest API is reached differently.
+	KubeAPIServerEndpoint string `json:"kubeAPIServerEndpoint,omitempty"`
+
+	// OIDCIssuerURL is the OIDC issuer URL the platform (CPO) renders from
+	// the HostedCluster configuration — the trust source for the bridge's
+	// NO_PROXY issuer entry (see the deployment emission's
+	// withOffClusterProxyEnv). It is deliberately NOT the guest
+	// Authentication CR's mirror: a guest admin can tamper with that
+	// mirror until HCCO reverts it, and a tampered issuer host on NO_PROXY
+	// is a direct dial into the management network. A full URL
+	// (https://host[:port][/path]); only the host is used. Empty or absent
+	// fails closed: no issuer entry is added, the issuer dial rides the
+	// konnectivity tunnel and login fails visibly until the platform
+	// template carries the field.
+	OIDCIssuerURL string `json:"oidcIssuerURL,omitempty"`
 
 	// KonnectivitySidecar, when its image is set, adds the
 	// konnectivity-proxy-socks5 sidecar that tunnels the bridge's service
@@ -91,6 +117,11 @@ type Scheduling struct {
 // KonnectivitySidecar parameterizes the konnectivity socks5 proxy sidecar.
 type KonnectivitySidecar struct {
 	Image string `json:"image,omitempty"`
+	// Command is the sidecar's container command, one whitespace-separated
+	// string. Defaults to the control-plane operator's
+	// konnectivity-socks5-proxy invocation; set it when a different image
+	// entrypoint or different arguments are needed.
+	Command string `json:"command,omitempty"`
 	// KubeconfigSecret defaults to service-network-admin-kubeconfig.
 	KubeconfigSecret string `json:"kubeconfigSecret,omitempty"`
 	// ProxyCertSecret defaults to konnectivity-client.
@@ -116,7 +147,14 @@ type TokenMinterSidecar struct {
 
 // ParseScheduling decodes the scheduling template from the console-scheduling
 // ConfigMap. A missing ConfigMap or key is not an error: it yields nil and
-// the placement defaults apply.
+// the placement defaults apply. A configured token-minter sidecar without
+// an audience is an error: the guest KAS only accepts service-account
+// tokens whose audience is the cluster issuer, so a minter without one
+// mints tokens the guest rejects. A template without the konnectivity
+// sidecar is an error too: it is mandatory in control-plane placement —
+// without the socks5 tunnel the bridge's plugin/thanos/alertmanager proxy
+// URLs resolve in the management cluster's DNS (an SSRF-shaped hole into
+// the management cluster's services).
 func ParseScheduling(cm *corev1.ConfigMap) (*Scheduling, error) {
 	if cm == nil {
 		return nil, nil
@@ -129,13 +167,30 @@ func ParseScheduling(cm *corev1.ConfigMap) (*Scheduling, error) {
 	if err := yaml.UnmarshalStrict([]byte(raw), s); err != nil {
 		return nil, fmt.Errorf("parsing %s/%s key %q: %w", cm.Namespace, cm.Name, schedulingConfigMapKey, err)
 	}
+	if s.TokenMinterSidecar != nil && s.TokenMinterSidecar.Image != "" && s.TokenMinterSidecar.Audience == "" {
+		return nil, fmt.Errorf("parsing %s/%s key %q: tokenMinterSidecar.audience is required when the token-minter sidecar is configured", cm.Namespace, cm.Name, schedulingConfigMapKey)
+	}
+	if s.KonnectivitySidecar == nil || s.KonnectivitySidecar.Image == "" {
+		return nil, fmt.Errorf("parsing %s/%s key %q: konnectivitySidecar.image is required — control-plane placement without the konnectivity sidecar leaves the bridge's service proxies dialing the management cluster's DNS", cm.Namespace, cm.Name, schedulingConfigMapKey)
+	}
 	return s, nil
 }
 
-// EffectiveReplicas returns the replica count to apply.
+// KonnectivityRequired is the error returned for a missing scheduling
+// template in control-plane placement: the konnectivity sidecar is
+// mandatory (see ParseScheduling).
+func KonnectivityRequired(cmName, cmNamespace string) error {
+	return fmt.Errorf("reading the scheduling template %s/%s: control-plane placement requires it with a konnectivity sidecar (konnectivitySidecar.image)", cmNamespace, cmName)
+}
+
+// EffectiveReplicas returns the replica count to apply. An explicit
+// replicas: 0 is coerced to 1: a management-side console with zero replicas
+// is indistinguishable from an outage for the hosted cluster's users, and
+// the HostedCluster lifecycle (not the scheduling template) is the way to
+// tear the operand down.
 func (s *Scheduling) EffectiveReplicas() int32 {
 	if s == nil || s.Replicas == nil || *s.Replicas < 1 {
-		return 2
+		return 1
 	}
 	return *s.Replicas
 }
@@ -163,6 +218,16 @@ func (s *Scheduling) EffectiveTolerations() []corev1.Toleration {
 		return nil
 	}
 	return s.Tolerations
+}
+
+// EffectiveKubeAPIServerEndpoint returns the guest kube-apiserver endpoint
+// the off-cluster bridge dials: the template value, or the in-namespace HCP
+// service by default.
+func (s *Scheduling) EffectiveKubeAPIServerEndpoint() string {
+	if s != nil && s.KubeAPIServerEndpoint != "" {
+		return s.KubeAPIServerEndpoint
+	}
+	return fmt.Sprintf("%s.%s.svc:%d", KASServiceName, api.OperandNamespace(), KASServicePort)
 }
 
 // EffectivePodLabels returns the labels to merge onto the pod template. The
@@ -197,6 +262,9 @@ func (s *Scheduling) Konnectivity() *KonnectivitySidecar {
 	}
 	if k.ProxyCAConfigMap == "" {
 		k.ProxyCAConfigMap = defaultKonnectivityProxyCAConfigMap
+	}
+	if k.Command == "" {
+		k.Command = defaultKonnectivityCommand
 	}
 	return &k
 }

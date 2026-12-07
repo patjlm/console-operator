@@ -17,29 +17,57 @@ No new user-facing API field.
 ```
 --placement=control-plane        # default: cluster (omitted = today's behavior)
 --config-kubeconfig=<path>       # required: the guest cluster API
---serving-cert-secret=<name>     # required: kubernetes.io/tls secret (tls.crt/tls.key) in the operand namespace
---console-url=<url>              # required: absolute https, no port, no path (only the hostname is used)
---downloads-url=<url>            # optional: same format rules
+--serving-cert-secret=<name>     # required: kubernetes.io/tls secret (tls.crt/tls.key) in the operand namespace, covering only the console hostname
+--downloads-serving-cert-secret=<name>  # optional: the downloads TLS sidecar's own kubernetes.io/tls secret, covering only the downloads hostname;
+                                  # empty derives console-downloads-serving-cert
+--console-url=<url>              # required: absolute https, no path; an explicit port is allowed and preserved
+--downloads-url=<url>            # optional: absolute https, no port, no path
 --operand-namespace=<name>       # or OPERAND_NAMESPACE env (downward API): the HCP namespace
 ```
 
 Validation fails fast at startup: control-plane placement **requires**
 `--config-kubeconfig` and asserts dual-API mode explicitly, requires
-`--serving-cert-secret` and a well-formed `--console-url` (a port would be
-silently dropped by the config builder and break the OAuth redirect match).
+`--serving-cert-secret` and a well-formed `--console-url` (absolute https,
+no path, query or fragment). The console URL may carry an explicit port,
+which is **preserved** into the console-config's `consoleBaseAddress` — the
+bridge derives its OAuth redirect URI from that address, so a console
+served on a non-443 port (for example behind a port-forward) must carry
+the port to match the registered redirect URI. The downloads URL keeps
+the port-less shape.
 The serving-cert secret gets a live existence check at startup that **warns
 but does not fail** — cert-manager may lag behind operator startup; the sync
 loop then waits on the secret with a `ConsoleServingCertSecretGet` condition.
 The URLs must carry DNS-resolvable hostnames (a malformed host such as
 `https://a;b` fails validation rather than reaching exposure). Setting
+`--downloads-url` without `OAUTH_PROXY_IMAGE` also fails: the downloads URL
+is https and only the oauth-proxy TLS sidecar terminates it.
+`--downloads-serving-cert-secret` is placement-gated the same way and is
+otherwise optional; empty derives `console-downloads-serving-cert`. The
+serving-cert secrets get a live existence check at startup that **warns
+but does not fail** — cert-manager may lag behind operator startup; the
+console sync loop then waits on the secret with a
+`ConsoleServingCertSecretGet` condition, and the downloads pod waits in
+ContainerCreating until its secret lands. Earlier versions required the
+console certificate's SAN to also cover the downloads hostname; that
+requirement is superseded — each certificate covers exactly its own
+hostname now (see the Downloads row below).
 
+## What changes in control-plane mode
+
+| Aspect | Behavior |
+|---|---|
 | Routes | none managed (dual-mode gate); the CPO router owns exposure |
-| Service | ClusterIP, port 8443 → 8443, never requests a service-CA-signed cert (removed via the `-`-suffix annotation key) |
+| Service | ClusterIP, port 8443 → 8443 (downloads: 8443 with the oauth-proxy sidecar, 8080 without it — the Service always targets the port that is actually listening), never requests a service-CA-signed cert (removed via the `-`-suffix annotation key) |
+| `service-ca` ConfigMap | not created, no injection requested; the HCP-namespace guest bundles are mounted instead |
 | Bridge serving cert | the provided secret (cert-manager or a reused platform wildcard); rotation is hot-reload, no rollout |
-| Bridge mode | off-cluster: in-namespace `kube-apiserver.<hcp-ns>.svc:6443` endpoint, public endpoint from config-API Infrastructure, thanos/alertmanager off-cluster URLs, bearer-token-file from the token-minter sidecar |
+| Bridge client trust | guest KAS CA (ConfigMap `root-ca`, key `ca.crt`) via `-ca-file`; guest service-serving CA (ConfigMap `service-serving-ca`, key `service-ca.crt`) via `-service-ca-file` |
+| Bridge mode | off-cluster: guest kube-apiserver endpoint from the scheduling template (default: the in-namespace `kube-apiserver.<hcp-ns>.svc:6443` service), public endpoint from config-API Infrastructure, thanos/alertmanager off-cluster URLs, bearer-token-file from the token-minter sidecar |
 | External URLs | operator-side flags win over the guest CR fields (see guardrails) |
+| Operand scheduling | operator-side template (see below), not guest-Infrastructure-derived |
 | Operand ServiceAccounts | none created; pods run on the namespace `default` SA with `automountServiceAccountToken: false` |
-| Downloads | oauth-proxy TLS sidecar on :8443 → 127.0.0.1:8080 mounting the provided cert; download-server pinned to UID 1001 with 6Gi ephemeral-storage |
+| Downloads | oauth-proxy TLS sidecar on :8443 → 127.0.0.1:8080 mounting its **own** serving-cert secret (`--downloads-serving-cert-secret`, default `console-downloads-serving-cert`; the console secret stays on the bridge); download-server pinned to UID 1001 with 6Gi ephemeral-storage. Setting `--downloads-url` without `OAUTH_PROXY_IMAGE` fails at startup (nothing else can terminate the https URL). Each certificate covers exactly its own hostname: both endpoints can share one router LB IP behind SNI-routed TLS passthrough, and browsers HTTP/2-coalesce same-IP connections — a certificate validating both origins lets a downloads request ride the console connection and land on the bridge's auth flow (missing_state). The sidecar runs `-provider=openshift` with `-skip-auth-regex=^/` (a pure TLS terminator): openshift is the only provider value the proxy recognizes, and its `Complete()` unconditionally starts a ConfigMap informer on `openshift-config-managed/oauth-serving-cert` — on a non-OpenShift management cluster that informer has no RBAC and its reflector logs a forbidden error roughly every 45s. Accepted deliberately: no provider-less mode exists in the proxy source, and the RBAC alternative would have the operator create a foreign namespace and role on the management cluster (platform territory; the namespace does not even exist on GKE-style hosts). The spam is log noise only — TLS termination is unaffected |
+| Owner references | none (dual-mode gate) |
+
 ## Guardrails — the guest CR is clamped
 
 The guest `Console` and `Ingress` CRs are user-facing configuration for a
@@ -73,16 +101,90 @@ anchored to the config (guest) cluster — the event lands next to the guest
 Console CR in the guest's `openshift-console-operator` namespace, where the
 guest admin looks.
 
-namespace (a CPO deliverable, rendered per hosted cluster). A missing
-ConfigMap yields the defaults. `podLabels` merge onto the pod template; the
-    # replicas: 1                       # default 1; the safe default until
-    #                                   # upstream session resilience lands
-    #                                   # (multi-replica OIDC needs it, or
-    #                                   # router session affinity)
-    # konnectivitySidecar:
-    #   image: <cpo-image>              # omit the sidecar entirely when unset
-continuously reconciled. The token-minter creates the guest `console`
-keeps the in-namespace guest KAS dial direct.
+## Scheduling and sidecar template
+
+Replicas, affinity, strategy, node selector and tolerations are derived from
+the **guest** Infrastructure CR in cluster mode; they are meaningless for a
+management-cluster workload. In control-plane mode the operator instead
+applies a template ConfigMap, `console-scheduling`, in the operand (HCP)
+namespace (a CPO deliverable, rendered per hosted cluster). The
+`konnectivitySidecar` entry is **mandatory**: without the socks5 tunnel the
+bridge's plugin/thanos/alertmanager proxy URLs resolve in the management
+cluster's DNS — an SSRF-shaped hole into the management cluster's services —
+so a missing template, or one without the sidecar, degrades the deployment
+sync (`FailedGetSchedulingConfig` on the console operator,
+`DownloadsDeploymentSync` on the downloads controller) until CPO provides
+it. `podLabels` merge onto the pod template; the
+`hypershift.openshift.io/request-serving-component: "true"` label is always
+applied (the CPO router's egress NetworkPolicy only reaches pods carrying
+it) and cannot be overridden.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: console-scheduling
+  namespace: <hcp-namespace>
+data:
+  scheduling: |
+    # replicas: 1                       # default 1 (an explicit 0 is coerced
+    #                                   # to 1 — teardown belongs to the
+    #                                   # HostedCluster lifecycle); the safe
+    #                                   # default until upstream session
+    #                                   # resilience lands (multi-replica
+    #                                   # OIDC needs it, or router session
+    #                                   # affinity)
+    # priorityClassName: hypershift-control-plane   # default
+    # nodeSelector: {}
+    # tolerations: []
+    # podLabels: {}
+    # kubeAPIServerEndpoint: kube-apiserver.<hcp-namespace>.svc:6443   # default shown
+    konnectivitySidecar:               # MANDATORY (see above)
+      image: <cpo-image>
+      # command: /usr/bin/control-plane-operator konnectivity-socks5-proxy run --prefer-ipv4=true   # default shown
+    #   kubeconfigSecret: service-network-admin-kubeconfig   # defaults shown
+    #   proxyCertSecret: konnectivity-client
+    #   proxyCAConfigMap: konnectivity-ca-bundle
+    # tokenMinterSidecar:
+    #   image: <cpo-image>
+    #   audience: <hcp-issuer-url>      # guest KAS accepts SA tokens with this audience
+    #   serviceAccountNamespace: openshift-console   # identity, pinned
+    #   serviceAccountName: console
+    #   kubeconfigSecret: service-network-admin-kubeconfig
+```
+
+The operator emits the konnectivity-socks5 and token-minter sidecars itself
+(framework shapes, parameterized): CPO's framework injection applies to
+Deployments CPO creates, and the bridge Deployment is operator-owned and
+continuously reconciled. Two template fields exist for the pieces the
+hypershift wiring (and a standalone placement deployment) may need to
+substitute: `konnectivitySidecar.command` (the sidecar's container command,
+one whitespace-separated string; the default is the control-plane
+operator's konnectivity-socks5-proxy invocation) and
+`kubeAPIServerEndpoint` (the guest KAS endpoint the off-cluster bridge
+dials; the default is the in-namespace HCP service, and `NO_PROXY` follows
+its host so the KAS dial stays direct). The token-minter's `audience` is required (the
+guest KAS only accepts service-account tokens whose audience is the cluster
+issuer), and its `kubeconfigSecret` backs its own volume — shared with the
+konnectivity sidecar's volume when both name the same secret. The token-minter creates the guest `console`
+ServiceAccount if absent — the operator's operand-SA role does not cover the
+guest identity namespace, which is why the minter (which holds a guest admin
+kubeconfig) owns it. With the konnectivity sidecar present, the bridge
+container gets `HTTP(S)_PROXY=socks5://127.0.0.1:8090` and a `NO_PROXY` that
+keeps the in-namespace guest KAS dial, the OIDC issuer host, and the cloud-API
+domain suffixes (a mirror of the sidecar's IsCloudAPI allowlist, covering the
+token/JWKS endpoints learned from the discovery document) direct.
+
+The issuer entry's **trust source is the scheduling template**, not the guest
+Authentication CR: the template carries a top-level `oidcIssuerURL` (the full
+issuer URL) that CPO renders from the HostedCluster configuration, and the
+operator puts its host on `NO_PROXY`. The guest CR is a mirror a guest admin
+can tamper with until HCCO reverts it — a tampered issuer host on `NO_PROXY`
+is a direct dial into the management network. With no template issuer the
+operator **fails closed**: no issuer entry, the issuer dial rides the tunnel
+and login fails visibly (zero-worker guests have no konnectivity agents)
+until the platform template carries the field.
+
   the router's name-sorted ACL evaluation.
 - **the platform base domain**: custom hostnames must sit OUTSIDE the
   platform's base domain entirely. The operator derives the domain from the
@@ -108,6 +210,11 @@ are ready). An already-claimed custom host is kept through later rollouts
 (hysteresis), and a reversion to the platform host is never delayed.
 the custom hostname with the reserved-platform-label guard and the
 cert-bearing-rollout gate intact; only the certificate source changes.
+- The `console-scheduling` ConfigMap's `scheduling` key carries a
+  top-level `oidcIssuerURL` string — the HC-configured OIDC issuer URL
+  (e.g. `oidcIssuerURL: https://issuer.example.com`) — which the operator
+  reads as the NO_PROXY issuer trust source. Absent means fail closed
+  (login rides the tunnel until CPO renders it).
 ## Deliverables split
 
 Operator (this mode):
@@ -123,18 +230,33 @@ CPO / deployer (outside this repo):
 
 - the operator Deployment with the flags and env (`CONSOLE_IMAGE`,
   `DOWNLOADS_IMAGE`, `OAUTH_PROXY_IMAGE` for the downloads TLS sidecar),
-  the guest kubeconfig injection, the serving-cert secret (cert-manager
-  `Certificate` or a reused platform wildcard; `kubernetes.io/tls` with
-  `tls.crt`/`tls.key`), the `root-ca` / `service-serving-ca` ConfigMaps,
+  the guest kubeconfig injection, the serving-cert secrets — the console
+certificate (cert-manager `Certificate` or a reused platform wildcard;
+`kubernetes.io/tls` with `tls.crt`/`tls.key`, covering only the console
+hostname) and the downloads certificate (same shape, covering only the
+downloads hostname; `--downloads-serving-cert-secret` names it, default
+`console-downloads-serving-cert`), the `root-ca` / `service-serving-ca` ConfigMaps,
   the `console-scheduling` template, the router Routes and the
   router → console:8443 NetworkPolicy, management-side RBAC (the
   `examples/dual-api/` Role applied in the HCP namespace), and the
   guest-side OIDC client secret (see below).
+## Caveats
+
 - **OIDC client secret carry is out of scope** (a later PR). The
   `oauthclientsecret` controller copies the secret referenced by the
   Authentication CR's OIDC client config from the guest `openshift-config`
   namespace into the operand `console-oauth-config` secret, which works in
   dual mode — test with a manually applied secret, as the experiment did.
+- **Thanos/Alertmanager off-cluster URLs are fixed** to the guest service
+  DNS names (`thanos-querier.openshift-monitoring.svc:9091`,
+  `alertmanager-main.openshift-monitoring.svc:9094`), reached through the
+  konnectivity socks5 tunnel; with guest user-workload monitoring disabled
+  the Observe metrics/alerts pages degrade.
+- Without `--downloads-url` no `ConsoleCLIDownload` CR is synced (there is
+  no route to derive the URL from).
+- The `trusted-ca-bundle` ConfigMap is still created (inert on non-OpenShift
+  management clusters; on an OpenShift management cluster it would inject
+  that cluster's trusted CA — harmless but noted).
 - Custom domains stay clamped until a guest→management certificate carry
   exists.
 - Requires a bridge image with the off-cluster `-service-ca-file` trust

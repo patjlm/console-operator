@@ -191,15 +191,15 @@ func TestDefaultDeployment(t *testing.T) {
 	infrastructureConfigExternalTopologyMode := infrastructureConfigWithTopology(configv1.ExternalTopologyMode,
 		configv1.HighlyAvailableTopologyMode)
 	consoleDeploymentTemplate := resourceread.ReadDeploymentV1OrDie(bindata.MustAsset("assets/deployments/console-deployment.yaml"))
-	withConsoleContainerImage(consoleDeploymentTemplate, consoleOperatorConfig, proxyConfig)
+	withConsoleContainerImage(consoleDeploymentTemplate, consoleOperatorConfig, proxyConfig, nil)
 	withConsoleVolumes(consoleDeploymentTemplate, &corev1.ConfigMap{
 		Data: map[string]string{"ca-bundle.crt": "test"},
-	}, nil, trustedCAConfigMapEmpty, nil, &operatorsv1.ConsoleCustomization{})
+	}, nil, trustedCAConfigMapEmpty, nil, &operatorsv1.ConsoleCustomization{}, nil, nil)
 	consoleDeploymentContainer := consoleDeploymentTemplate.Spec.Template.Spec.Containers[0]
 	consoleDeploymentVolumes := consoleDeploymentTemplate.Spec.Template.Spec.Volumes
 	withConsoleVolumes(consoleDeploymentTemplate, &corev1.ConfigMap{
 		Data: map[string]string{"ca-bundle.crt": "test"},
-	}, nil, trustedCAConfigMapSet, nil, &operatorsv1.ConsoleCustomization{})
+	}, nil, trustedCAConfigMapSet, nil, &operatorsv1.ConsoleCustomization{}, nil, nil)
 	consoleDeploymentContainerTrusted := consoleDeploymentTemplate.Spec.Template.Spec.Containers[0]
 	consoleDeploymentVolumesTrusted := consoleDeploymentTemplate.Spec.Template.Spec.Volumes
 
@@ -555,6 +555,8 @@ func TestDefaultDeployment(t *testing.T) {
 				tt.args.consoleServingCertSecret,
 				tt.args.proxyConfig,
 				tt.args.infrastructureConfig,
+				nil,
+				nil,
 			), tt.want); diff != nil {
 				t.Error(diff)
 			}
@@ -698,7 +700,7 @@ func TestWithConsoleAnnotations(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			withConsoleAnnotations(tt.args.deployment, tt.args.consoleConfigMap, tt.args.serviceCAConfigMap, tt.args.authServerCAConfigMap, tt.args.trustedCAConfigMap, tt.args.oAuthClientSecret, tt.args.sessionSecret, tt.args.consoleServingCertSecret, tt.args.proxyConfig, tt.args.infrastructureConfig)
+			withConsoleAnnotations(tt.args.deployment, tt.args.consoleConfigMap, tt.args.serviceCAConfigMap, tt.args.authServerCAConfigMap, tt.args.trustedCAConfigMap, tt.args.oAuthClientSecret, tt.args.sessionSecret, tt.args.consoleServingCertSecret, tt.args.proxyConfig, tt.args.infrastructureConfig, nil)
 			if diff := deep.Equal(tt.args.deployment, tt.want); diff != nil {
 				t.Error(diff)
 			}
@@ -745,10 +747,10 @@ func TestServingCertAnnotationChangesOnRotation(t *testing.T) {
 	}
 
 	depBefore := makeDeployment()
-	withConsoleAnnotations(depBefore, consoleConfigMap, serviceCAConfigMap, nil, trustedCAConfigMap, oAuthClientSecret, nil, oldCert, proxyConfig, infrastructureConfig)
+	withConsoleAnnotations(depBefore, consoleConfigMap, serviceCAConfigMap, nil, trustedCAConfigMap, oAuthClientSecret, nil, oldCert, proxyConfig, infrastructureConfig, nil)
 
 	depAfter := makeDeployment()
-	withConsoleAnnotations(depAfter, consoleConfigMap, serviceCAConfigMap, nil, trustedCAConfigMap, oAuthClientSecret, nil, newCert, proxyConfig, infrastructureConfig)
+	withConsoleAnnotations(depAfter, consoleConfigMap, serviceCAConfigMap, nil, trustedCAConfigMap, oAuthClientSecret, nil, newCert, proxyConfig, infrastructureConfig, nil)
 
 	oldVal := depBefore.ObjectMeta.Annotations[servingCertSecretResourceVersionAnnotation]
 	newVal := depAfter.ObjectMeta.Annotations[servingCertSecretResourceVersionAnnotation]
@@ -794,7 +796,7 @@ func TestConfigMapAnnotationsUseContentHash(t *testing.T) {
 
 	annotationsFor := func(serviceCA, authCA, trustedCA *corev1.ConfigMap) map[string]string {
 		dep := makeDeployment()
-		withConsoleAnnotations(dep, consoleConfigMap, serviceCA, authCA, trustedCA, oAuthClientSecret, nil, servingCert, proxyConfig, infrastructureConfig)
+		withConsoleAnnotations(dep, consoleConfigMap, serviceCA, authCA, trustedCA, oAuthClientSecret, nil, servingCert, proxyConfig, infrastructureConfig, nil)
 		return dep.ObjectMeta.Annotations
 	}
 
@@ -1496,6 +1498,8 @@ func TestWithConsoleVolumes(t *testing.T) {
 				tt.args.trustedCAConfigMap,
 				tt.args.sessionSecret,
 				tt.args.customization,
+				nil,
+				nil,
 			)
 			if diff := deep.Equal(tt.args.deployment, tt.want); diff != nil {
 				t.Error(diff)
@@ -1591,7 +1595,7 @@ func TestWithConsoleContainerImage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			withConsoleContainerImage(tt.args.deployment, tt.args.operatorConfig, tt.args.proxyConfig)
+			withConsoleContainerImage(tt.args.deployment, tt.args.operatorConfig, tt.args.proxyConfig, nil)
 			if diff := deep.Equal(tt.args.deployment, tt.want); diff != nil {
 				t.Error(diff)
 			}
@@ -2060,7 +2064,7 @@ func TestDefaultDownloadsDeployment(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if diff := deep.Equal(DefaultDownloadsDeployment(tt.args.config, tt.args.infrastructure), tt.want); diff != nil {
+			if diff := deep.Equal(DefaultDownloadsDeployment(tt.args.config, tt.args.infrastructure, nil, nil), tt.want); diff != nil {
 				t.Error(diff)
 			}
 		})

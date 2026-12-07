@@ -32,12 +32,14 @@ import (
 	"github.com/openshift/library-go/pkg/operator/resource/resourceapply"
 	"github.com/openshift/library-go/pkg/operator/resource/resourcemerge"
 	"github.com/openshift/library-go/pkg/operator/resourcesynccontroller"
+	"github.com/openshift/library-go/pkg/operator/v1helpers"
 
 	// operator
 	"github.com/openshift/console-operator/pkg/api"
 	controllersutil "github.com/openshift/console-operator/pkg/console/controllers/util"
 	customerrors "github.com/openshift/console-operator/pkg/console/errors"
 	"github.com/openshift/console-operator/pkg/console/metrics"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/status"
 	configmapsub "github.com/openshift/console-operator/pkg/console/subresource/configmap"
 	deploymentsub "github.com/openshift/console-operator/pkg/console/subresource/deployment"
@@ -68,6 +70,8 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		consoleRoute  *routev1.Route
 		consoleURL    *url.URL
 	)
+
+	co.addPlacementClampCondition(statusHandler, controllerContext, updatedOperatorConfig, set.ClampReasons)
 
 	if len(set.Operator.Spec.Ingress.ConsoleURL) == 0 {
 		clusterVersionConfig, err := co.clusterVersionLister.Get(api.VersionResourceName)
@@ -175,6 +179,14 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 
 	additionalHosts := routesub.GetAdditionalRouteHostnames(set.Ingress)
 
+	// In placement mode the operator-side console URL is authoritative and
+	// may carry an explicit port (a console served on a non-443 port, for
+	// example behind a port-forward); the bridge derives its OAuth redirect
+	// URI from consoleBaseAddress, so the port must survive. Cluster-mode
+	// URLs are route-derived and always 443 — the hostname-only form keeps
+	// that behavior byte-identical.
+	consoleHost := placement.ConsoleHost(consoleURL, co.placement)
+
 	cm, cmErrReason, cmErr := co.SyncConfigMap(
 		ctx,
 		set.Operator,
@@ -184,7 +196,7 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		authnConfig,
 		consoleRoute,
 		controllerContext.Recorder(),
-		consoleURL.Hostname(),
+		consoleHost,
 		techPreviewEnabled,
 		olmLifecycleMetadataEnabled,
 		additionalHosts,
@@ -226,7 +238,14 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		return statusHandler.FlushAndReturn(ctx, secErr)
 	}
 
-	consoleServingCertSecret, servingCertErr := co.secretsLister.Secrets(api.OperandNamespace()).Get(api.ConsoleServingCertName)
+	// In placement mode the serving certificate is a provided
+	// (cert-manager-managed) secret, not the service-CA-signed
+	// console-serving-cert.
+	servingCertSecretName := api.ConsoleServingCertName
+	if placement.Enabled(co.placement) {
+		servingCertSecretName = co.placement.ServingCertSecretName
+	}
+	consoleServingCertSecret, servingCertErr := co.secretsLister.Secrets(api.OperandNamespace()).Get(servingCertSecretName)
 	statusHandler.AddConditions(status.HandleProgressingOrDegraded("ConsoleServingCertSecretGet", "FailedGet", servingCertErr))
 	if servingCertErr != nil {
 		return statusHandler.FlushAndReturn(ctx, servingCertErr)
@@ -245,6 +264,7 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		consoleServingCertSecret,
 		set.Proxy,
 		set.Infrastructure,
+		authnConfig,
 		controllerContext.Recorder(),
 	)
 	statusHandler.AddConditions(status.HandleProgressingOrDegraded("DeploymentSync", depErrReason, depErr))
@@ -338,9 +358,14 @@ func (co *consoleOperator) SyncDeployment(
 	consoleServingCertSecret *corev1.Secret,
 	proxyConfig *configv1.Proxy,
 	infrastructureConfig *configv1.Infrastructure,
+	authnConfig *configv1.Authentication,
 	recorder events.Recorder,
 ) (consoleDeployment *appsv1.Deployment, reason string, err error) {
 	updatedOperatorConfig := operatorConfig.DeepCopy()
+	scheduling, schedulingErr := co.getPlacementScheduling()
+	if schedulingErr != nil {
+		return nil, "FailedGetSchedulingConfig", schedulingErr
+	}
 	requiredDeployment := deploymentsub.DefaultDeployment(
 		operatorConfig,
 		cm,
@@ -353,6 +378,8 @@ func (co *consoleOperator) SyncDeployment(
 		consoleServingCertSecret,
 		proxyConfig,
 		infrastructureConfig,
+		co.placement,
+		scheduling,
 	)
 	genChanged := operatorConfig.ObjectMeta.Generation != operatorConfig.Status.ObservedGeneration
 
@@ -433,6 +460,13 @@ func (co *consoleOperator) SyncConfigMap(
 		if !apierrors.IsNotFound(mcErr) {
 			return nil, "FailedGetManagedConfig", mcErr
 		}
+		managedConfig = &corev1.ConfigMap{}
+	}
+	if placement.Enabled(co.placement) {
+		// the guest's managed console-config layer is user-side
+		// configuration for a management-side workload; it is clamped so a
+		// guest cluster-admin cannot rewrite servingInfo, consoleBaseAddress
+		// or the off-cluster endpoint settings
 		managedConfig = &corev1.ConfigMap{}
 	}
 	nodeList, nodeListErr := co.nodeLister.List(labels.Everything())
@@ -591,6 +625,14 @@ func (co *consoleOperator) GetTelemetryConfiguration(ctx context.Context, operat
 
 // apply service-ca configmap
 func (co *consoleOperator) SyncServiceCAConfigMap(ctx context.Context, operatorConfig *operatorv1.Console) (consoleCM *corev1.ConfigMap, reason string, err error) {
+	if placement.Enabled(co.placement) {
+		// No injection request and no operand asset: the HCP-namespace guest
+		// service-serving CA (ConfigMap service-serving-ca) is mounted
+		// directly by the deployment builder. On a non-OpenShift management
+		// cluster the injection annotation is inert anyway; on an OpenShift
+		// one it would mint a useless (and wrong-cluster) cert.
+		return nil, "", nil
+	}
 	required := configmapsub.DefaultServiceCAConfigMap(operatorConfig)
 	// we can't use `resourceapply.ApplyConfigMap` since it compares data, and the service serving cert operator injects the data
 	existing, err := co.targetNSConfigMapLister.ConfigMaps(required.Namespace).Get(required.Name)
@@ -973,14 +1015,24 @@ func (co *consoleOperator) syncSessionSecret(
 	}
 
 	var required *corev1.Secret
+	var changed bool
 	if sessionSecret == nil {
 		required = secretsub.DefaultSessionSecret(operatorConfig)
+		changed = true
 	} else {
 		required = sessionSecret.DeepCopy()
-		changed := secretsub.ResetSessionSecretKeysIfNeeded(required)
-		if !changed {
-			return required, nil
-		}
+		changed = secretsub.ResetSessionSecretKeysIfNeeded(required)
+	}
+	// In placement mode the secret must also carry the previous key pair
+	// from the start: the bridge reads current + previous keys from
+	// /var/session-secret and warns on every start while the previous files
+	// are missing (a never-rotated secret has none). Cluster mode keeps the
+	// upstream shape — previous keys appear only after a real rotation.
+	if placement.Enabled(co.placement) {
+		changed = secretsub.SeedPreviousSessionKeys(required) || changed
+	}
+	if !changed {
+		return required, nil
 	}
 
 	var secret *corev1.Secret
@@ -1021,3 +1073,103 @@ func getTLSConfigFromObservedConfig(operatorConfig *operatorv1.Console) (configv
 
 	return configv1.TLSProtocolVersion(minTLSVersion), cipherSuites, groups, nil
 }
+
+// getPlacementScheduling reads the scheduling/sidecar template ConfigMap
+// from the operand (HCP) namespace. The template is required in placement
+// mode (the konnectivity sidecar is mandatory); a missing ConfigMap or key
+// is an error that degrades the deployment sync — the bridge must never be
+// applied without the sidecar, which would leave its service proxies
+// dialing the management cluster's DNS.
+func (co *consoleOperator) getPlacementScheduling() (*placement.Scheduling, error) {
+	if !placement.Enabled(co.placement) {
+		return nil, nil
+	}
+	cm, err := co.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(placement.SchedulingConfigMapName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, placement.KonnectivityRequired(placement.SchedulingConfigMapName, api.OperandNamespace())
+		}
+		return nil, err
+	}
+	scheduling, err := placement.ParseScheduling(cm)
+	if err != nil {
+		return nil, err
+	}
+	if scheduling == nil {
+		return nil, placement.KonnectivityRequired(placement.SchedulingConfigMapName, api.OperandNamespace())
+	}
+	return scheduling, nil
+}
+
+// addPlacementClampCondition surfaces the clamp reasons computed fresh at
+// the start of this sync from the raw Console and Ingress CRs as a
+// ConfigClamped condition on the guest Console CR, and emits an event on
+// transitions only (the resync runs every minute, so unconditional events
+// would spam). Events go to the management cluster via the operator's
+// recorder; the condition is the only signal guest admins see.
+//
+// With placement mode off the condition is not written unless a previous
+// placement-mode run left it True — a stale clamp must clear, but a
+// cluster-mode CR's status stays untouched.
+func (co *consoleOperator) addPlacementClampCondition(statusHandler status.StatusHandler, controllerContext factory.SyncContext, operatorConfig *operatorv1.Console, reasons []string) {
+	if !placement.Enabled(co.placement) {
+		if !hasTrueClampCondition(operatorConfig) {
+			return
+		}
+		statusHandler.AddCondition(status.ConditionUpdate{
+			ConditionType: configClampedCondition,
+			StatusUpdateFn: v1helpers.UpdateConditionFn(operatorv1.OperatorCondition{
+				Type:   configClampedCondition,
+				Status: operatorv1.ConditionFalse,
+				Reason: "AsExpected",
+			}),
+		})
+		return
+	}
+
+	condition := clampCondition(reasons)
+	if !slices.Equal(reasons, co.lastClampReasons) {
+		if len(reasons) > 0 {
+			controllerContext.Recorder().Eventf("PlacementConfigClamped", "control-plane placement mode clamped guest cluster configuration: %s", strings.Join(reasons, "; "))
+		}
+		co.lastClampReasons = reasons
+	}
+
+	statusHandler.AddCondition(status.ConditionUpdate{
+		ConditionType:  configClampedCondition,
+		StatusUpdateFn: v1helpers.UpdateConditionFn(condition),
+	})
+}
+
+// clampCondition builds the ConfigClamped condition for the freshly
+// computed clamp reasons (empty reasons = no active clamp).
+func clampCondition(reasons []string) operatorv1.OperatorCondition {
+	condition := operatorv1.OperatorCondition{
+		Type:   configClampedCondition,
+		Status: operatorv1.ConditionFalse,
+		Reason: "AsExpected",
+	}
+	if len(reasons) > 0 {
+		condition.Status = operatorv1.ConditionTrue
+		condition.Reason = "PlacementModeClamp"
+		condition.Message = "control-plane placement mode clamped guest cluster configuration: " + strings.Join(reasons, "; ")
+	}
+	return condition
+}
+
+// hasTrueClampCondition reports whether the operator CR carries a stale
+// ConfigClamped condition from a previous placement-mode run.
+func hasTrueClampCondition(operatorConfig *operatorv1.Console) bool {
+	for _, condition := range operatorConfig.Status.Conditions {
+		if condition.Type == configClampedCondition && condition.Status != operatorv1.ConditionFalse {
+			return true
+		}
+	}
+	return false
+}
+
+// configClampedCondition is a non-standard condition type: the standard
+// status helpers only emit Degraded/Progressing/Available/Upgradeable.
+// library-go's ClusterOperator aggregation ignores non-standard types,
+// which is acceptable — the condition's audience is the guest admin.
+const configClampedCondition = "ConfigClamped"

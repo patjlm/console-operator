@@ -15,6 +15,20 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
+// ConsoleHost returns the host the console-config's consoleBaseAddress is
+// built from. In placement mode the operator-side console URL is
+// authoritative and may carry an explicit port (a console served on a
+// non-443 port, for example behind a port-forward): the bridge derives its
+// OAuth redirect URI from consoleBaseAddress, so the port must survive.
+// Cluster-mode URLs are route-derived and always 443 — the hostname-only
+// form keeps that behavior unchanged.
+func ConsoleHost(u *url.URL, opts *Options) string {
+	if Enabled(opts) {
+		return u.Host
+	}
+	return u.Hostname()
+}
+
 // auth. This route-side guard is the SNI-shadowing backstop for the
 // first label; the WHOLE platform domain is off limits to custom
 // hostnames through the CR-level domain rule (PlatformDomain, applied
@@ -61,6 +75,22 @@ func UnderPlatformDomain(host, domain string) bool {
 	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
+// DefaultDownloadsServingCertSecretName is the derived name of the
+// downloads serving-cert secret when --downloads-serving-cert-secret is
+// empty.
+const DefaultDownloadsServingCertSecretName = "console-downloads-serving-cert"
+
+// EffectiveDownloadsServingCertSecretName returns the secret the downloads
+// TLS sidecar mounts: the flag value, or the derived default when unset. A
+// nil Options falls back to the default (the sidecar is placement-only, so
+// a nil Options never reaches the emission path).
+func EffectiveDownloadsServingCertSecretName(opts *Options) string {
+	if opts != nil && opts.DownloadsServingCertSecretName != "" {
+		return opts.DownloadsServingCertSecretName
+	}
+	return DefaultDownloadsServingCertSecretName
+}
+
 // Mode selects where the console operand is placed.
 type Mode string
 
@@ -89,16 +119,31 @@ type Options struct {
 	// handshake, so renewals do not require a rollout.
 	ServingCertSecretName string
 
+	// DownloadsServingCertSecretName is the name of the secret in the operand
+	// (HCP) namespace that carries the downloads TLS sidecar's certificate.
+	// Optional; empty derives DefaultDownloadsServingCertSecretName. The
+	// certificate must cover ONLY the downloads hostname (and the bridge
+	// cert only the console hostname): both endpoints can share one router
+	// LB IP behind SNI-routed passthrough, and browsers HTTP/2-coalesce
+	// same-IP connections — a certificate validating both origins lets a
+	// downloads request ride the console connection and land on the
+	// bridge's auth flow. Same kubernetes.io/tls shape (cert-manager output
+	// matches) and hot-reload caveat as the bridge certificate.
+	DownloadsServingCertSecretName string
+
 	// ConsoleURL is the externally visible console URL. It must be absolute
-	// https with no port and no path: the config builder keeps only the
-	// hostname, and a port would be silently dropped and break the OAuth
-	// redirect match.
+	// https with no path, query or fragment; an explicit port is allowed
+	// and preserved: the bridge derives its OAuth redirect URI from the
+	// console base address, so a console served on a non-443 port (for
+	// example behind a port-forward) must carry that port here to match the
+	// registered redirect URI.
 	ConsoleURL string
 
 	// DownloadsURL is the externally visible CLI downloads URL, subject to
 	// the same format rules. Optional; without it no ConsoleCLIDownload CR
 	// is synced in placement mode (there is no route to derive it from).
 	DownloadsURL string
+
 	// DownloadsTLSProxy reports whether the downloads oauth-proxy TLS
 	// sidecar will be emitted (OAUTH_PROXY_IMAGE set on the operator). It is
 	// not a flag: the starter resolves it from the operator environment,
@@ -128,8 +173,8 @@ func Validate(opts *Options, configKubeconfigSet, dualMode bool) error {
 		opts.Mode = ModeCluster
 		fallthrough
 	case ModeCluster:
-		if opts.ServingCertSecretName != "" || opts.ConsoleURL != "" || opts.DownloadsURL != "" {
-			return fmt.Errorf("--serving-cert-secret, --console-url and --downloads-url require --placement=control-plane")
+		if opts.ServingCertSecretName != "" || opts.DownloadsServingCertSecretName != "" || opts.ConsoleURL != "" || opts.DownloadsURL != "" {
+			return fmt.Errorf("--serving-cert-secret, --downloads-serving-cert-secret, --console-url and --downloads-url require --placement=control-plane")
 		}
 		return nil
 	case ModeControlPlane:
@@ -146,11 +191,13 @@ func Validate(opts *Options, configKubeconfigSet, dualMode bool) error {
 	if opts.ServingCertSecretName == "" {
 		return fmt.Errorf("--placement=control-plane requires --serving-cert-secret (a kubernetes.io/tls secret with tls.crt/tls.key in the operand namespace)")
 	}
-	if err := validateHTTPSURL("--console-url", opts.ConsoleURL); err != nil {
+	// a port is allowed on the console URL and preserved into
+	// consoleBaseAddress (the bridge derives its OAuth redirect URI from it)
+	if err := validateHTTPSURL("--console-url", opts.ConsoleURL, true); err != nil {
 		return err
 	}
 	if opts.DownloadsURL != "" {
-		if err := validateHTTPSURL("--downloads-url", opts.DownloadsURL); err != nil {
+		if err := validateHTTPSURL("--downloads-url", opts.DownloadsURL, false); err != nil {
 			return err
 		}
 	}
@@ -158,10 +205,6 @@ func Validate(opts *Options, configKubeconfigSet, dualMode bool) error {
 }
 
 // validateHTTPSURL enforces the URL shape the placement mode can honor:
-// absolute https, host present, no port, no path, no query or fragment. The
-// config builder keeps only the hostname, so a port would be silently
-// dropped and break the OAuth redirect match.
-func validateHTTPSURL(flag, value string) error {
 // absolute https, a DNS-resolvable host (a malformed host like "a;b"
 // parses as a URL yet would produce a Route the router can never admit —
 // and, on the guest-override path, one the operator must not feed into
@@ -170,6 +213,7 @@ func validateHTTPSURL(flag, value string) error {
 // consoleBaseAddress, from which the bridge derives its OAuth redirect
 // URI); without it a port is rejected (the downloads URL is served as-is
 // in CLI download links and no port is expected there).
+func validateHTTPSURL(flag, value string, allowPort bool) error {
 	if value == "" {
 		return fmt.Errorf("%s is required", flag)
 	}
@@ -186,8 +230,8 @@ func validateHTTPSURL(flag, value string) error {
 	if errs := validation.IsDNS1123Subdomain(u.Hostname()); len(errs) != 0 {
 		return fmt.Errorf("%s must carry a DNS-resolvable hostname (%v): %q", flag, errs, value)
 	}
-	if u.Port() != "" {
-		return fmt.Errorf("%s must not carry a port (only the hostname is used): %q", flag, value)
+	if u.Port() != "" && !allowPort {
+		return fmt.Errorf("%s must not carry a port: %q", flag, value)
 	}
 	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("%s must not carry a path, query or fragment: %q", flag, value)

@@ -10,6 +10,7 @@ import (
 	// kube / openshift
 	"github.com/openshift/library-go/pkg/controller/controllercmd"
 	// us
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/starter"
 	"github.com/openshift/console-operator/pkg/console/version"
 )
@@ -17,6 +18,7 @@ import (
 func NewOperator() *cobra.Command {
 
 	var configKubeconfig, deploymentKubeconfig, operandNamespace string
+	var placementMode, servingCertSecret, downloadsServingCertSecret, consoleURL, downloadsURL string
 
 	cmd := controllercmd.
 		NewControllerCommandConfig(
@@ -29,6 +31,13 @@ func NewOperator() *cobra.Command {
 					ConfigKubeconfig:     configKubeconfig,
 					DeploymentKubeconfig: deploymentKubeconfig,
 					OperandNamespace:     operandNamespace,
+					Placement: placement.Options{
+						Mode:                           placement.Mode(placementMode),
+						ServingCertSecretName:          servingCertSecret,
+						DownloadsServingCertSecretName: downloadsServingCertSecret,
+						ConsoleURL:                     consoleURL,
+						DownloadsURL:                   downloadsURL,
+					},
 				})
 			},
 			clock.RealClock{}).
@@ -46,5 +55,15 @@ func NewOperator() *cobra.Command {
 		"Path to a kubeconfig file for the API server receiving the console operand workloads. Empty uses the in-cluster configuration.")
 	cmd.Flags().StringVar(&operandNamespace, "operand-namespace", "",
 		"Namespace the console operand workloads are applied to. Empty falls back to the OPERAND_NAMESPACE environment variable, then to openshift-console. Identity references (Authentication.status.oidcClients) stay pinned to openshift-console on the config cluster; OAuthClient is cluster-scoped and has no namespace.")
+	cmd.Flags().StringVar(&placementMode, "placement", "cluster",
+		"Operand placement mode: cluster (default) or control-plane (HyperShift control-plane component on the management cluster; requires --config-kubeconfig).")
+	cmd.Flags().StringVar(&servingCertSecret, "serving-cert-secret", "",
+		"control-plane placement: name of the kubernetes.io/tls secret (tls.crt/tls.key) in the operand namespace that provides the bridge serving certificate (covering only the console hostname).")
+	cmd.Flags().StringVar(&downloadsServingCertSecret, "downloads-serving-cert-secret", "",
+		"control-plane placement: name of the kubernetes.io/tls secret (tls.crt/tls.key) in the operand namespace that provides the downloads TLS sidecar's certificate (covering only the downloads hostname). Empty derives console-downloads-serving-cert.")
+	cmd.Flags().StringVar(&consoleURL, "console-url", "",
+		"control-plane placement: externally visible console URL, absolute https with no path (an explicit port is allowed and preserved — the bridge derives its OAuth redirect URI from it).")
+	cmd.Flags().StringVar(&downloadsURL, "downloads-url", "",
+		"control-plane placement: externally visible CLI downloads URL, absolute https with no port and no path. Optional; without it no ConsoleCLIDownload CR is synced.")
 	return cmd
 }

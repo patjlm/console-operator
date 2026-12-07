@@ -173,10 +173,13 @@ func (c *oauthClientSecretController) syncSecret(ctx context.Context, clientSecr
 // determining the operator's management state
 // TODO: extract this logic to where it can be used for all controllers
 func (c *oauthClientSecretController) handleManaged() (bool, error) {
-	operatorSpec, _, _, err := c.operatorClient.GetOperatorState()
+	// read through the console operator lister (not the generic operator
+	// client) so the placement-mode sanitizing wrapper is honored
+	operatorConfig, err := c.consoleOperatorLister.Get(api.ConfigResourceName)
 	if err != nil {
 		return false, fmt.Errorf("failed to retrieve operator config: %w", err)
 	}
+	operatorSpec := &operatorConfig.Spec
 
 	switch managementState := operatorSpec.ManagementState; managementState {
 	case operatorv1.Managed:

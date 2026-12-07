@@ -39,6 +39,7 @@ import (
 	routev1listers "github.com/openshift/client-go/route/listers/route/v1"
 	"github.com/openshift/console-operator/pkg/api"
 	"github.com/openshift/console-operator/pkg/console/controllers/util"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	consolestatus "github.com/openshift/console-operator/pkg/console/status"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
@@ -98,6 +99,12 @@ type consoleOperator struct {
 
 	lastDeploymentAvailableTime     time.Time
 	lastAppliedDeploymentGeneration int64
+
+	// placement mode (nil or Mode==cluster keeps the default behavior)
+	placement *placement.Options
+	// lastClampReasons suppresses repeat ConfigClamped events; the resync
+	// runs every minute
+	lastClampReasons []string
 }
 
 type trackables struct {
@@ -148,6 +155,8 @@ func NewConsoleOperator(
 	versionGetter status.VersionGetter,
 	recorder events.Recorder,
 	resourceSyncer resourcesynccontroller.ResourceSyncer,
+	// placement mode (nil leaves the default behavior unchanged)
+	placementOpts *placement.Options,
 ) factory.Controller {
 
 	secretsInformer := coreV1.Secrets()
@@ -200,6 +209,8 @@ func NewConsoleOperator(
 		resourceSyncer:      resourceSyncer,
 
 		monitoringDeploymentLister: monitoringDeploymentInformer.Lister(),
+
+		placement: placementOpts,
 	}
 
 	informers := []factory.Informer{
@@ -256,7 +267,7 @@ func NewConsoleOperator(
 		factory.NamesFilter(api.OAuthClientName),
 		oauthClientSwitchedInformer.Informer(),
 	).WithFilteredEventsInformers(
-		util.IncludeNamesFilter(deployment.ConsoleOauthConfigName, api.ConsoleServingCertName),
+		util.IncludeNamesFilter(c.servingCertSecretNames()...),
 		secretsInformer.Informer(),
 	).WithFilteredEventsInformers(
 		util.IncludeNamesFilter(telemetry.TelemetryConfigMapName),
@@ -266,6 +277,17 @@ func NewConsoleOperator(
 		monitoringDeploymentInformer.Informer(),
 	).ResyncEvery(time.Minute).WithSync(c.Sync).
 		ToController("ConsoleOperator", recorder.WithComponentSuffix("console-operator"))
+}
+
+// servingCertSecretNames returns the secret names whose changes must
+// trigger a sync: the operand OAuth client secret and, depending on the
+// mode, the service-CA-signed console-serving-cert or the placement-mode
+// provided serving-cert secret.
+func (c *consoleOperator) servingCertSecretNames() []string {
+	if placement.Enabled(c.placement) {
+		return []string{deployment.ConsoleOauthConfigName, c.placement.ServingCertSecretName}
+	}
+	return []string{deployment.ConsoleOauthConfigName, api.ConsoleServingCertName}
 }
 
 // startPollAndRestartIfResourceEnabled is a helper function to watch for the re-creation of a resource that is initiated
@@ -316,14 +338,25 @@ type configSet struct {
 	Proxy          *configv1.Proxy
 	OAuth          *configv1.OAuth
 	Ingress        *configv1.Ingress
+	// ClampReasons are the placement-mode clamp reasons computed fresh from
+	// the raw Console and Ingress CRs at the start of this sync (empty in
+	// cluster mode), surfaced as the ConfigClamped condition.
+	ClampReasons []string
 }
 
 func (c *consoleOperator) Sync(ctx context.Context, controllerContext factory.SyncContext) error {
+	// The raw (unsanitized) Console CR: the main operator clamps it itself
+	// below, computing the clamp reasons fresh on every sync — no
+	// accumulating state, so a guest admin cleaning the CR clears the
+	// ConfigClamped condition on the next sync. (Every other controller
+	// reads the same CR through the sanitizing lister wrapper installed by
+	// the starter; its reads stay clamped but record nothing.)
 	operatorConfig, err := c.consoleOperatorLister.Get(api.ConfigResourceName)
 	if err != nil {
 		klog.Errorf("failed to retrieve operator config: %v", err)
 		return err
 	}
+	operatorConfig, consoleClampReasons := placement.ClampConsole(operatorConfig, c.placement)
 
 	startTime := time.Now()
 	klog.V(4).Infof("started syncing operator %q (%v)", operatorConfig.Name, startTime)
@@ -363,13 +396,22 @@ func (c *consoleOperator) Sync(ctx context.Context, controllerContext factory.Sy
 		return err
 	}
 
+	// placement mode: componentRoutes stripped (custom domains are
+	// guest-side configuration; exposure is platform-owned)
+	clampedIngress, ingressClampReasons := placement.ClampIngress(ingressConfig, c.placement)
+
 	configs := configSet{
 		Console:        consoleConfig.DeepCopy(),
 		Operator:       operatorConfig.DeepCopy(),
 		Infrastructure: infrastructureConfig.DeepCopy(),
 		Proxy:          proxyConfig.DeepCopy(),
 		OAuth:          oauthConfig.DeepCopy(),
-		Ingress:        ingressConfig.DeepCopy(),
+		// DeepCopy even though ClampIngress already copied in placement
+		// mode: in cluster mode it returns the informer's cached object,
+		// and every other member of the set is a copy — a consumer
+		// mutating the set must never touch the shared cache
+		Ingress:      clampedIngress.DeepCopy(),
+		ClampReasons: append(consoleClampReasons, ingressClampReasons...),
 	}
 
 	if err := c.handleSync(ctx, controllerContext, configs); err != nil {

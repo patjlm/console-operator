@@ -32,12 +32,14 @@ func TestDeploymentBuildersFollowOperandNamespace(t *testing.T) {
 		&corev1.Secret{},
 		&configv1.Proxy{},
 		infrastructureConfig,
+		nil,
+		nil,
 	)
 	if console.Namespace != "clusters-example" {
 		t.Errorf("expected console deployment namespace clusters-example, got %q", console.Namespace)
 	}
 
-	downloads := DefaultDownloadsDeployment(operatorConfig, infrastructureConfig)
+	downloads := DefaultDownloadsDeployment(operatorConfig, infrastructureConfig, nil, nil)
 	if downloads.Namespace != "clusters-example" {
 		t.Errorf("expected downloads deployment namespace clusters-example, got %q", downloads.Namespace)
 	}

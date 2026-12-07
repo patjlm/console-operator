@@ -11,6 +11,8 @@ import (
 	// openshift
 	"github.com/openshift/library-go/pkg/config/client"
 	"github.com/openshift/library-go/pkg/controller/controllercmd"
+
+	"github.com/openshift/console-operator/pkg/console/placement"
 )
 
 // DualAPIOptions carries the kubeconfig paths for the two APIs the operator
@@ -30,6 +32,10 @@ type DualAPIOptions struct {
 	// deployers via the downward API to land the operand in the operator's
 	// own namespace), then to the openshift-console constant.
 	OperandNamespace string
+	// Placement carries the control-plane placement mode options; see the
+	// placement package. Mode "cluster" (the zero value) leaves the default
+	// behavior unchanged.
+	Placement placement.Options
 }
 
 // apiPair holds the JSON and protobuf REST configs for one API side (config

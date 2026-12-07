@@ -19,6 +19,7 @@ import (
 	operatorv1 "github.com/openshift/api/operator/v1"
 	"github.com/openshift/console-operator/bindata"
 	"github.com/openshift/console-operator/pkg/api"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/subresource/util"
 	"github.com/openshift/library-go/pkg/operator/resource/resourceread"
 )
@@ -61,11 +62,20 @@ type volumeConfig struct {
 	name     string
 	readOnly bool
 	path     string
+	// sourceName is the Secret or ConfigMap the volume is backed by; it
+	// defaults to the volume name. Placement mode uses it to keep volume
+	// names and mount paths stable while the source object is
+	// parameterized (provided serving-cert secret, HCP-namespace CA
+	// ConfigMaps).
+	sourceName string
 	// isSecret or isConfigMap and isEmptyDir are mutually exclusive
 	isSecret    bool
 	isConfigMap bool
 	isEmptyDir  bool
-	mappedKeys  map[string]string
+	// emptyDirMedium sets the emptyDir medium (Memory for the shared
+	// token file).
+	emptyDirMedium corev1.StorageMedium
+	mappedKeys     map[string]string
 }
 
 func DefaultDeployment(
@@ -80,6 +90,8 @@ func DefaultDeployment(
 	consoleServingCertSecret *corev1.Secret,
 	proxyConfig *configv1.Proxy,
 	infrastructureConfig *configv1.Infrastructure,
+	placementOpts *placement.Options,
+	scheduling *placement.Scheduling,
 ) *appsv1.Deployment {
 	authnCATrustConfigMap := localOAuthServingCertConfigMap
 	if authnCATrustConfigMap == nil {
@@ -90,9 +102,15 @@ func DefaultDeployment(
 	// the manifest carries the default operand namespace; follow the
 	// parameterized one
 	deployment.Namespace = api.OperandNamespace()
-	withReplicas(deployment, infrastructureConfig)
-	withAffinity(deployment, infrastructureConfig, "ui")
-	withStrategy(deployment, infrastructureConfig)
+	if placement.Enabled(placementOpts) {
+		// operator-side scheduling input replaces the guest-derived values
+		withPlacementScheduling(deployment, scheduling)
+	} else {
+		withReplicas(deployment, infrastructureConfig)
+		withAffinity(deployment, infrastructureConfig, "ui")
+		withStrategy(deployment, infrastructureConfig)
+		withNodeSelector(deployment, infrastructureConfig)
+	}
 	withConsoleAnnotations(
 		deployment,
 		consoleConfigMap,
@@ -104,6 +122,7 @@ func DefaultDeployment(
 		consoleServingCertSecret,
 		proxyConfig,
 		infrastructureConfig,
+		placementOpts,
 	)
 	withConsoleVolumes(
 		deployment,
@@ -112,16 +131,29 @@ func DefaultDeployment(
 		trustedCAConfigMap,
 		sessionSecret,
 		&operatorConfig.Spec.Customization,
+		placementOpts,
+		scheduling,
 	)
-	withConsoleContainerImage(deployment, operatorConfig, proxyConfig)
-	withNodeSelector(deployment, infrastructureConfig)
+	withConsoleContainerImage(deployment, operatorConfig, proxyConfig, placementOpts)
 	util.AddOwnerRef(deployment, util.OwnerRefFrom(operatorConfig))
+	if placement.Enabled(placementOpts) {
+		// off-cluster bridge emission: the bridge talks to the config API
+		// (guest cluster) from the management cluster
+		withOffClusterBridgeArgs(deployment, infrastructureConfig, scheduling)
+		if scheduling.Konnectivity() != nil {
+			withOffClusterProxyEnv(deployment, scheduling)
+		}
+		withPlacementSidecars(deployment, scheduling)
+		deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, placementVolumes(scheduling)...)
+	}
 	return deployment
 }
 
 func DefaultDownloadsDeployment(
 	operatorConfig *operatorv1.Console,
 	infrastructureConfig *configv1.Infrastructure,
+	placementOpts *placement.Options,
+	scheduling *placement.Scheduling,
 ) *appsv1.Deployment {
 	downloadsDeployment := resourceread.ReadDeploymentV1OrDie(
 		bindata.MustAsset("assets/deployments/downloads-deployment.yaml"),
@@ -129,11 +161,15 @@ func DefaultDownloadsDeployment(
 	// the manifest carries the default operand namespace; follow the
 	// parameterized one
 	downloadsDeployment.Namespace = api.OperandNamespace()
-	withReplicas(downloadsDeployment, infrastructureConfig)
-	withAffinity(downloadsDeployment, infrastructureConfig, "downloads")
-	withStrategy(downloadsDeployment, infrastructureConfig)
+	if placement.Enabled(placementOpts) {
+		withDownloadsPlacement(downloadsDeployment, placementOpts, scheduling)
+	} else {
+		withReplicas(downloadsDeployment, infrastructureConfig)
+		withAffinity(downloadsDeployment, infrastructureConfig, "downloads")
+		withStrategy(downloadsDeployment, infrastructureConfig)
+		withNodeSelector(downloadsDeployment, infrastructureConfig)
+	}
 	withDownloadsContainerImage(downloadsDeployment)
-	withNodeSelector(downloadsDeployment, infrastructureConfig)
 	util.AddOwnerRef(downloadsDeployment, util.OwnerRefFrom(operatorConfig))
 	return downloadsDeployment
 }
@@ -232,6 +268,9 @@ func withStrategy(deployment *appsv1.Deployment, infrastructureConfig *configv1.
 // deployment rollouts when the ConfigMap is rewritten with identical
 // content (e.g. during componentRoute churn in techpreview tests).
 func configMapContentHash(cm *corev1.ConfigMap) string {
+	if cm == nil {
+		return ""
+	}
 	h := sha256.New()
 	keys := make([]string, 0, len(cm.Data))
 	for k := range cm.Data {
@@ -272,7 +311,16 @@ func withConsoleAnnotations(
 	consoleServingCertSecret *corev1.Secret,
 	proxyConfig *configv1.Proxy,
 	infrastructureConfig *configv1.Infrastructure,
+	placementOpts *placement.Options,
 ) {
+	// In placement mode the serving cert is a cert-manager-managed secret:
+	// the bridge hot-reloads the key pair on every handshake and the kubelet
+	// refreshes non-subPath secret volumes, so renewals must NOT roll the
+	// deployment. Keep the annotation key with a constant empty value.
+	servingCertRV := consoleServingCertSecret.GetResourceVersion()
+	if placement.Enabled(placementOpts) {
+		servingCertRV = ""
+	}
 	deployment.ObjectMeta.Annotations = map[string]string{
 		configMapResourceVersionAnnotation:            configMapContentHash(consoleConfigMap),
 		serviceCAConfigMapResourceVersionAnnotation:   configMapContentHash(serviceCAConfigMap),
@@ -281,7 +329,7 @@ func withConsoleAnnotations(
 		infrastructureConfigResourceVersionAnnotation: infrastructureConfig.GetResourceVersion(),
 		secretResourceVersionAnnotation:               oAuthClientSecret.GetResourceVersion(),
 		consoleImageAnnotation:                        util.GetImageEnv("CONSOLE_IMAGE"),
-		servingCertSecretResourceVersionAnnotation:    consoleServingCertSecret.GetResourceVersion(),
+		servingCertSecretResourceVersionAnnotation:    servingCertRV,
 	}
 
 	if authServerCAConfigMap != nil {
@@ -306,35 +354,41 @@ func withConsoleVolumes(
 	trustedCAConfigMap *corev1.ConfigMap,
 	sessionSecret *corev1.Secret,
 	customization *operatorv1.ConsoleCustomization,
+	placementOpts *placement.Options,
+	scheduling *placement.Scheduling,
 ) {
-	volumeConfig := defaultVolumeConfig()
+	volumeConfigs := defaultVolumeConfig()
+
+	if placement.Enabled(placementOpts) {
+		volumeConfigs = withPlacementVolumeConfig(volumeConfigs, placementOpts, scheduling)
+	}
 
 	caBundle, caBundleExists := trustedCAConfigMap.Data["ca-bundle.crt"]
 	if caBundleExists && caBundle != "" {
-		volumeConfig = append(volumeConfig, trustedCAVolume())
+		volumeConfigs = append(volumeConfigs, trustedCAVolume())
 	}
 
 	if len(customization.Logos) > 0 {
-		volumeConfig = withCustomLogoVolumes(volumeConfig, customization.Logos)
+		volumeConfigs = withCustomLogoVolumes(volumeConfigs, customization.Logos)
 		// TODO remove deprecated CustomLogoFile API
 	} else if customization.CustomLogoFile.Name != "" && customization.CustomLogoFile.Key != "" {
-		volumeConfig = append(volumeConfig, customLogoVolume(customization.CustomLogoFile.Name))
+		volumeConfigs = append(volumeConfigs, customLogoVolume(customization.CustomLogoFile.Name))
 	}
 
 	if oauthServingCert != nil {
-		volumeConfig = append(volumeConfig, oauthServingCertVolumeConfig())
+		volumeConfigs = append(volumeConfigs, oauthServingCertVolumeConfig())
 	}
 
 	if authServerCAConfigMap != nil {
-		volumeConfig = append(volumeConfig, authServerCAVolumeConfig(authServerCAConfigMap.Name))
+		volumeConfigs = append(volumeConfigs, authServerCAVolumeConfig(authServerCAConfigMap.Name))
 	}
 
 	if sessionSecret != nil {
-		volumeConfig = append(volumeConfig, sessionSecretVolumeConfig())
+		volumeConfigs = append(volumeConfigs, sessionSecretVolumeConfig())
 	}
 
-	volMountList := make([]corev1.VolumeMount, len(volumeConfig))
-	for i, item := range volumeConfig {
+	volMountList := make([]corev1.VolumeMount, len(volumeConfigs))
+	for i, item := range volumeConfigs {
 		volMountList[i] = corev1.VolumeMount{
 			Name:      item.name,
 			ReadOnly:  item.readOnly,
@@ -343,14 +397,20 @@ func withConsoleVolumes(
 	}
 	deployment.Spec.Template.Spec.Containers[0].VolumeMounts = volMountList
 
-	vols := make([]corev1.Volume, len(volumeConfig))
-	for i, item := range volumeConfig {
+	sourceName := func(item volumeConfig) string {
+		if item.sourceName != "" {
+			return item.sourceName
+		}
+		return item.name
+	}
+	vols := make([]corev1.Volume, len(volumeConfigs))
+	for i, item := range volumeConfigs {
 		if item.isSecret {
 			vols[i] = corev1.Volume{
 				Name: item.name,
 				VolumeSource: corev1.VolumeSource{
 					Secret: &corev1.SecretVolumeSource{
-						SecretName: item.name,
+						SecretName: sourceName(item),
 					},
 				},
 			}
@@ -368,7 +428,7 @@ func withConsoleVolumes(
 				VolumeSource: corev1.VolumeSource{
 					ConfigMap: &corev1.ConfigMapVolumeSource{
 						LocalObjectReference: corev1.LocalObjectReference{
-							Name: item.name,
+							Name: sourceName(item),
 						},
 						Items: items,
 					},
@@ -379,12 +439,57 @@ func withConsoleVolumes(
 			vols[i] = corev1.Volume{
 				Name: item.name,
 				VolumeSource: corev1.VolumeSource{
-					EmptyDir: &corev1.EmptyDirVolumeSource{},
+					EmptyDir: &corev1.EmptyDirVolumeSource{Medium: item.emptyDirMedium},
 				},
 			}
 		}
 	}
 	deployment.Spec.Template.Spec.Volumes = vols
+}
+
+// withPlacementVolumeConfig adapts the standard operand volumes for
+// placement mode: the serving-cert volume is backed by the provided secret
+// (volume name and mount path stay fixed), the service-ca volume is backed
+// by the HCP-namespace guest bundle instead of the operator-created
+// service-ca ConfigMap, and the guest KAS CA plus the token-minter's shared
+// token file are mounted on the bridge container.
+func withPlacementVolumeConfig(volumeConfigs []volumeConfig, opts *placement.Options, scheduling *placement.Scheduling) []volumeConfig {
+	for i := range volumeConfigs {
+		if volumeConfigs[i].name == api.ConsoleServingCertName {
+			volumeConfigs[i].sourceName = opts.ServingCertSecretName
+		}
+		if volumeConfigs[i].name == api.ServiceCAConfigMapName {
+			// the HCP-namespace bundle replaces the operand asset; the
+			// operator never requests service-CA injection here
+			volumeConfigs[i].sourceName = placement.GuestServiceCAConfigMapName
+			volumeConfigs[i].mappedKeys = map[string]string{
+				placement.GuestServiceCAKey: placement.GuestServiceCAKey,
+			}
+		}
+	}
+
+	volumeConfigs = append(volumeConfigs, volumeConfig{
+		name:        "guest-ca",
+		readOnly:    true,
+		path:        placement.GuestCAMountPath,
+		isConfigMap: true,
+		sourceName:  placement.GuestCAConfigMapName,
+		mappedKeys: map[string]string{
+			placement.GuestCAKey: placement.GuestCAKey,
+		},
+	})
+
+	if scheduling.TokenMinter() != nil {
+		volumeConfigs = append(volumeConfigs, volumeConfig{
+			name:           consoleSATokenVolume,
+			readOnly:       true,
+			path:           placement.ConsoleSATokenMountPath,
+			isEmptyDir:     true,
+			emptyDirMedium: corev1.StorageMediumMemory,
+		})
+	}
+
+	return volumeConfigs
 }
 
 func withCustomLogoVolumes(volumeConfig []volumeConfig, customLogos []operatorv1.Logo) []volumeConfig {
@@ -421,12 +526,20 @@ func withConsoleContainerImage(
 	deployment *appsv1.Deployment,
 	operatorConfig *operatorv1.Console,
 	proxyConfig *configv1.Proxy,
+	placementOpts *placement.Options,
 ) {
 	commands := deployment.Spec.Template.Spec.Containers[0].Command
 	commands = withLogLevelFlag(operatorConfig.Spec.LogLevel, commands)
 	commands = withStatusPageFlag(operatorConfig.Spec.Providers, commands)
 	deployment.Spec.Template.Spec.Containers[0].Command = commands
-	deployment.Spec.Template.Spec.Containers[0].Env = setEnvironmentVariables(proxyConfig)
+	if placement.Enabled(placementOpts) {
+		// the guest cluster's proxy config does not apply to a
+		// management-cluster pod; the off-cluster proxy env (konnectivity
+		// socks5) is set by withOffClusterProxyEnv
+		deployment.Spec.Template.Spec.Containers[0].Env = nil
+	} else {
+		deployment.Spec.Template.Spec.Containers[0].Env = setEnvironmentVariables(proxyConfig)
+	}
 	// console distinguishes cookie sessions by pod names in OIDC envs
 	deployment.Spec.Template.Spec.Containers[0].Env = append(
 		deployment.Spec.Template.Spec.Containers[0].Env,
