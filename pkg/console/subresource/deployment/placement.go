@@ -316,8 +316,8 @@ func withPlacementSidecars(deployment *appsv1.Deployment, scheduling *placement.
 
 func konnectivitySidecar(k *placement.KonnectivitySidecar) corev1.Container {
 	return corev1.Container{
-		Name:    konnectivitySidecarName,
-		Image:   k.Image,
+		Name:  konnectivitySidecarName,
+		Image: k.Image,
 		// the command comes from the scheduling template (one
 		// whitespace-separated string; the default is the control-plane
 		// operator's konnectivity-socks5-proxy invocation)

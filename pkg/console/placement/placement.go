@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -29,11 +30,6 @@ func ConsoleHost(u *url.URL, opts *Options) string {
 	return u.Hostname()
 }
 
-// auth. This route-side guard is the SNI-shadowing backstop for the
-// first label; the WHOLE platform domain is off limits to custom
-// hostnames through the CR-level domain rule (PlatformDomain, applied
-// by ClampCustomCertHostnames), which supersedes the older
-// deeper-subdomains-are-guest-territory stance.
 func urlHost(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
@@ -41,15 +37,22 @@ func urlHost(rawURL string) string {
 	}
 	return u.Hostname()
 }
-// PlatformDomain returns the platform's base domain — the territory a
-// guest custom hostname must stay OUTSIDE of — derived from the
+
+// URLHost is the exported form of urlHost: the host part of an absolute
+// https URL, or "" when the URL is not usable. Consumers outside the
+// placement package (the custom-certificate carry in the main sync) need
+// the desired effective hostname of a URL field.
+func URLHost(rawURL string) string {
+	return urlHost(rawURL)
+}
+
+// PlatformDomain returns the platform's base domain — derived from the
 // Infrastructure apiServerURL (the -k8s-public-endpoint source): the
 // host with its first label dropped (api.<cluster>.<domain> →
 // <cluster>.<domain>; on HCP the per-cluster domain the control-plane
-// router serves its SNI names under). A host equal to or under it is
-// platform territory: a guest Route there could shadow platform names
-// in the router's name-sorted ACL evaluation, and platform wildcard
-// certificates could cover it (the coalescing hazard). An apiServerURL
+// router serves its SNI names under). The platform names and their
+// wildcard certificates live at exactly ONE label under this domain
+// (see UnderPlatformDomain for the boundary). An apiServerURL
 // that yields no multi-label host returns "" — the domain rule is
 // skipped (the input is platform-rendered; missing means the platform
 // did not provide it).
@@ -65,14 +68,24 @@ func PlatformDomain(apiServerURL string) string {
 	return strings.Join(labels[1:], ".")
 }
 
-// UnderPlatformDomain reports whether host is equal to or a subdomain of
-// the platform domain (see PlatformDomain). An empty domain never
-// matches.
+// UnderPlatformDomain reports whether host is the platform domain
+// itself or a DIRECT child of it (one label under the domain): the
+// territory the platform router serves its exact-hostname SNI ACLs on
+// and the platform wildcard certificates cover — a custom hostname
+// there could collide with a platform name or fall under a platform
+// wildcard (the coalescing hazard). Deeper subdomains are delegated
+// territory (for example the guest ingress zone, NS-delegated from the
+// platform) and are allowed as custom hostnames: preserved guest-side
+// console URLs live there. An empty domain never matches.
 func UnderPlatformDomain(host, domain string) bool {
 	if domain == "" || host == "" {
 		return false
 	}
-	return host == domain || strings.HasSuffix(host, "."+domain)
+	if host == domain {
+		return true
+	}
+	_, rest, _ := strings.Cut(host, ".")
+	return rest == domain
 }
 
 // DefaultDownloadsServingCertSecretName is the derived name of the
