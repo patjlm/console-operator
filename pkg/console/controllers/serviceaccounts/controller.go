@@ -119,7 +119,7 @@ func (c *ServiceAccountSyncController) Sync(ctx context.Context, controllerConte
 }
 
 func (c *ServiceAccountSyncController) removeServiceAccount(ctx context.Context) error {
-	err := c.serviceAccountClient.ServiceAccounts(api.OpenShiftConsoleNamespace).Delete(ctx, c.serviceAccountName, metav1.DeleteOptions{})
+	err := c.serviceAccountClient.ServiceAccounts(api.OperandNamespace()).Delete(ctx, c.serviceAccountName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -173,6 +173,9 @@ func (c *ServiceAccountSyncController) DefaultServiceAccount(cr *operatorv1.Cons
 	serviceAccount := resourceread.ReadServiceAccountV1OrDie(
 		bindata.MustAsset(fmt.Sprintf("assets/serviceaccounts/%s-sa.yaml", c.serviceAccountName)),
 	)
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	serviceAccount.Namespace = api.OperandNamespace()
 	if serviceAccount.Name == "" {
 		return nil, fmt.Errorf("No service account found for name %v .", c.serviceAccountName)
 	}

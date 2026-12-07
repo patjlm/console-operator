@@ -196,3 +196,16 @@ func TestRemoveDuplicateStr(t *testing.T) {
 		})
 	}
 }
+
+// TestSharedMetaFollowsOperandNamespace asserts every SharedMeta-based stub
+// (secrets, configmaps, deployments, service accounts) lands in the
+// parameterized operand namespace.
+func TestSharedMetaFollowsOperandNamespace(t *testing.T) {
+	t.Cleanup(func() { api.SetOperandNamespace("") })
+	api.SetOperandNamespace("clusters-example")
+
+	meta := SharedMeta()
+	if meta.Namespace != "clusters-example" {
+		t.Errorf("expected SharedMeta namespace clusters-example, got %q", meta.Namespace)
+	}
+}

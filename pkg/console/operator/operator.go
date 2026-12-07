@@ -405,14 +405,14 @@ func (c *consoleOperator) removeConsole(ctx context.Context, operatorConfig *ope
 	defer klog.V(2).Info("finished deleting console resources")
 	var errs []error
 	// configmaps
-	errs = append(errs, c.configMapClient.ConfigMaps(api.TargetNamespace).Delete(ctx, configmap.Stub().Name, metav1.DeleteOptions{}))
-	errs = append(errs, c.configMapClient.ConfigMaps(api.TargetNamespace).Delete(ctx, configmap.ServiceCAStub().Name, metav1.DeleteOptions{}))
+	errs = append(errs, c.configMapClient.ConfigMaps(api.OperandNamespace()).Delete(ctx, configmap.Stub().Name, metav1.DeleteOptions{}))
+	errs = append(errs, c.configMapClient.ConfigMaps(api.OperandNamespace()).Delete(ctx, configmap.ServiceCAStub().Name, metav1.DeleteOptions{}))
 	// secret
-	errs = append(errs, c.secretsClient.Secrets(api.TargetNamespace).Delete(ctx, secret.Stub().Name, metav1.DeleteOptions{}))
+	errs = append(errs, c.secretsClient.Secrets(api.OperandNamespace()).Delete(ctx, secret.Stub().Name, metav1.DeleteOptions{}))
 
 	// deployment
 	// NOTE: CVO controls the deployment for downloads, console-operator cannot delete it.
-	errs = append(errs, c.deploymentClient.Deployments(api.TargetNamespace).Delete(ctx, deployment.Stub().Name, metav1.DeleteOptions{}))
+	errs = append(errs, c.deploymentClient.Deployments(api.OperandNamespace()).Delete(ctx, deployment.Stub().Name, metav1.DeleteOptions{}))
 	// clear the console URL from the public config map in openshift-config-managed
 	// (a config-API namespace)
 	_, _, updateConfigErr := resourceapply.ApplyConfigMap(ctx, c.configSideConfigMapClient, recorder, configmap.EmptyPublicConfig())

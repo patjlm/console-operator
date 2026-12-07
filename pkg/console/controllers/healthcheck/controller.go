@@ -136,7 +136,7 @@ func (c *HealthCheckController) Sync(ctx context.Context, controllerContext fact
 		activeRouteName = api.OpenshiftConsoleCustomRouteName
 	}
 
-	activeRoute, activeRouteErr := c.routeLister.Routes(api.OpenShiftConsoleNamespace).Get(activeRouteName)
+	activeRoute, activeRouteErr := c.routeLister.Routes(api.OperandNamespace()).Get(activeRouteName)
 	statusHandler.AddConditions(status.HandleProgressingOrDegraded("RouteHealth", "FailedRouteGet", activeRouteErr))
 	if activeRouteErr != nil {
 		klog.V(4).Infof("failed getting %q route for performing health check: %v", activeRouteName, activeRouteErr)
@@ -235,9 +235,9 @@ func (c *HealthCheckController) getCA(ctx context.Context, tls *routev1.TLSConfi
 	}
 
 	for _, cmName := range []string{api.TrustedCAConfigMapName, api.DefaultIngressCertConfigMapName} {
-		cm, err := c.configMapLister.ConfigMaps(api.OpenShiftConsoleNamespace).Get(cmName)
+		cm, err := c.configMapLister.ConfigMaps(api.OperandNamespace()).Get(cmName)
 		if err != nil {
-			klog.V(4).Infof("failed to GET configmap %s / %s ", api.OpenShiftConsoleNamespace, cmName)
+			klog.V(4).Infof("failed to GET configmap %s / %s ", api.OperandNamespace(), cmName)
 			return nil, err
 		}
 		if ok := caCertPool.AppendCertsFromPEM([]byte(cm.Data["ca-bundle.crt"])); !ok {

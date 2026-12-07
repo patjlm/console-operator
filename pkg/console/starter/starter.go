@@ -81,6 +81,19 @@ const tlsGroupPreferencesFeatureGate configv1.FeatureGateName = "TLSGroupPrefere
 
 func RunOperator(ctx context.Context, controllerContext *controllercmd.ControllerContext, options DualAPIOptions) error {
 
+	// Resolve the operand namespace before any client or informer is built:
+	// the operand-namespace informer factories and every operand builder read
+	// api.OperandNamespace(). See resolveOperandNamespace for the resolution
+	// order; the constant fallback preserves single-cluster behavior exactly
+	// (the operator's own namespace is openshift-console-operator, not the
+	// operand namespace, so the env var is only present where a deployer set
+	// it).
+	operandNamespace := resolveOperandNamespace(options.OperandNamespace)
+	if operandNamespace != "" && operandNamespace != api.TargetNamespace {
+		klog.Infof("operand namespace parameterized to %q (identity references stay %q)", operandNamespace, api.ConfigClusterConsoleNamespace)
+	}
+	api.SetOperandNamespace(operandNamespace)
+
 	configAPI, deployAPI, err := resolveAPIs(controllerContext, options)
 	if err != nil {
 		return err
@@ -435,6 +448,16 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 	versionRecorder := status.NewVersionGetter()
 	versionRecorder.SetVersion("operator", os.Getenv("OPERATOR_IMAGE_VERSION"))
 
+	// In dual mode the ClusterOperator status lives on the config cluster,
+	// where the operand namespace (a deployment-API namespace) does not
+	// exist: the related namespace reference stays the identity namespace
+	// (openshift-console), not the operand namespace. In single mode the
+	// parameterized operand namespace is on the same cluster and is the
+	// correct reference.
+	relatedNamespace := api.OperandNamespace()
+	if cl.dualMode {
+		relatedNamespace = api.ConfigClusterConsoleNamespace
+	}
 	clusterOperatorStatus := status.NewClusterOperatorStatusController(
 		api.ClusterOperatorName,
 		[]configv1.ObjectReference{
@@ -444,7 +467,7 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 			{Group: configv1.GroupName, Resource: proxyResource, Name: api.ConfigResourceName},
 			{Group: configv1.GroupName, Resource: oauthResource, Name: api.ConfigResourceName},
 			{Group: corev1.GroupName, Resource: namespaceResource, Name: api.OpenShiftConsoleOperatorNamespace},
-			{Group: corev1.GroupName, Resource: namespaceResource, Name: api.OpenShiftConsoleNamespace},
+			{Group: corev1.GroupName, Resource: namespaceResource, Name: relatedNamespace},
 			{Group: corev1.GroupName, Resource: configMapResource, Name: api.OpenShiftConsolePublicConfigMapName, Namespace: api.OpenShiftConfigManagedNamespace},
 			{Group: rbacv1.GroupName, Resource: clusterRoleResource, Name: api.OpenShiftConsoleOperator},
 			{Group: rbacv1.GroupName, Resource: clusterRoleResource, Name: api.OpenShiftConsoleName},
@@ -686,7 +709,7 @@ func startStaticResourceSyncing(resourceSyncer *resourcesynccontroller.ResourceS
 	// from: 'openshift-config-managed' namespace
 	// to:   'openshift-console' namespace
 	err := resourceSyncer.SyncConfigMap(
-		resourcesynccontroller.ResourceLocation{Name: api.OAuthServingCertConfigMapName, Namespace: api.OpenShiftConsoleNamespace},
+		resourcesynccontroller.ResourceLocation{Name: api.OAuthServingCertConfigMapName, Namespace: api.OperandNamespace()},
 		resourcesynccontroller.ResourceLocation{Name: api.OAuthServingCertConfigMapName, Namespace: api.OpenShiftConfigManagedNamespace},
 	)
 	if err != nil {
@@ -697,7 +720,7 @@ func startStaticResourceSyncing(resourceSyncer *resourcesynccontroller.ResourceS
 	// from: 'openshift-config-managed' namespace
 	// to:   'openshift-console' namespace
 	return resourceSyncer.SyncConfigMap(
-		resourcesynccontroller.ResourceLocation{Name: api.DefaultIngressCertConfigMapName, Namespace: api.OpenShiftConsoleNamespace},
+		resourcesynccontroller.ResourceLocation{Name: api.DefaultIngressCertConfigMapName, Namespace: api.OperandNamespace()},
 		resourcesynccontroller.ResourceLocation{Name: api.DefaultIngressCertConfigMapName, Namespace: api.OpenShiftConfigManagedNamespace},
 	)
 }
@@ -709,7 +732,7 @@ func getResourceSyncer(controllerContext *controllercmd.ControllerContext, confi
 		resourceSyncerInformers := v1helpers.NewKubeInformersForNamespaces(
 			deployKubeClient,
 			api.OpenShiftConfigNamespace,
-			api.OpenShiftConsoleNamespace,
+			api.OperandNamespace(),
 			api.OpenShiftConfigManagedNamespace,
 		)
 		resourceSyncer := resourcesynccontroller.NewResourceSyncController(
@@ -737,10 +760,10 @@ func getResourceSyncer(controllerContext *controllercmd.ControllerContext, confi
 			resync,
 			informers.WithNamespace(api.OpenShiftConfigManagedNamespace),
 		),
-		api.OpenShiftConsoleNamespace: informers.NewSharedInformerFactoryWithOptions(
+		api.OperandNamespace(): informers.NewSharedInformerFactoryWithOptions(
 			deployKubeClient,
 			resync,
-			informers.WithNamespace(api.OpenShiftConsoleNamespace),
+			informers.WithNamespace(api.OperandNamespace()),
 		),
 	}
 	resourceSyncer := resourcesynccontroller.NewResourceSyncController(

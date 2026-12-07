@@ -122,7 +122,7 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 			oidcProvider := authnConfig.Spec.OIDCProviders[0]
 			certAuthorityName := oidcProvider.Issuer.CertificateAuthority.Name
 			if certAuthorityName != "" {
-				targetNamespaceAuthServerCA, err = co.targetNSConfigMapLister.ConfigMaps(api.OpenShiftConsoleNamespace).Get(certAuthorityName)
+				targetNamespaceAuthServerCA, err = co.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(certAuthorityName)
 				statusHandler.AddConditions(status.HandleProgressingOrDegraded("OIDCProviderTrustedAuthorityConfigGet", "FailedGet", err))
 				if err != nil {
 					return statusHandler.FlushAndReturn(ctx, err)
@@ -220,13 +220,13 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		}
 	}
 
-	clientSecret, secErr := co.secretsLister.Secrets(api.TargetNamespace).Get(secretsub.Stub().Name)
+	clientSecret, secErr := co.secretsLister.Secrets(api.OperandNamespace()).Get(secretsub.Stub().Name)
 	statusHandler.AddConditions(status.HandleProgressingOrDegraded("OAuthClientSecretGet", "FailedGet", secErr))
 	if secErr != nil {
 		return statusHandler.FlushAndReturn(ctx, secErr)
 	}
 
-	consoleServingCertSecret, servingCertErr := co.secretsLister.Secrets(api.TargetNamespace).Get(api.ConsoleServingCertName)
+	consoleServingCertSecret, servingCertErr := co.secretsLister.Secrets(api.OperandNamespace()).Get(api.ConsoleServingCertName)
 	statusHandler.AddConditions(status.HandleProgressingOrDegraded("ConsoleServingCertSecretGet", "FailedGet", servingCertErr))
 	if servingCertErr != nil {
 		return statusHandler.FlushAndReturn(ctx, servingCertErr)
@@ -763,7 +763,7 @@ func (co *consoleOperator) SyncCustomLogoConfigMap(operatorConfig *operatorv1.Co
 }
 
 func (co *consoleOperator) ValidateOAuthServingCertConfigMap(ctx context.Context) (oauthServingCert *corev1.ConfigMap, reason string, err error) {
-	oauthServingCertConfigMap, err := co.targetNSConfigMapLister.ConfigMaps(api.OpenShiftConsoleNamespace).Get(api.OAuthServingCertConfigMapName)
+	oauthServingCertConfigMap, err := co.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(api.OAuthServingCertConfigMapName)
 	if err != nil {
 		klog.V(4).Infoln("oauth-serving-cert configmap not found")
 		return nil, "FailedGet", fmt.Errorf("oauth-serving-cert configmap not found")
@@ -872,7 +872,7 @@ func (co *consoleOperator) UpdateCustomLogoSyncSource(targetName string, unsync 
 	}
 
 	target := resourcesynccontroller.ResourceLocation{
-		Namespace: api.OpenShiftConsoleNamespace,
+		Namespace: api.OperandNamespace(),
 		Name:      targetName,
 	}
 
@@ -967,7 +967,7 @@ func (co *consoleOperator) syncSessionSecret(
 	recorder events.Recorder,
 ) (*corev1.Secret, error) {
 
-	sessionSecret, err := co.secretsLister.Secrets(api.TargetNamespace).Get(api.SessionSecretName)
+	sessionSecret, err := co.secretsLister.Secrets(api.OperandNamespace()).Get(api.SessionSecretName)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, err
 	}

@@ -170,7 +170,7 @@ func (c *ServiceSyncController) SyncRedirectService(ctx context.Context, routeCo
 }
 
 func (c *ServiceSyncController) removeService(ctx context.Context, serviceName string) error {
-	err := c.serviceClient.Services(api.OpenShiftConsoleNamespace).Delete(ctx, serviceName, metav1.DeleteOptions{})
+	err := c.serviceClient.Services(api.OperandNamespace()).Delete(ctx, serviceName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -184,12 +184,18 @@ func (c *ServiceSyncController) getDefaultService(ingressDisabled bool) *corev1.
 	} else {
 		service = resourceread.ReadServiceV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/services/%s-nodeport-service.yaml", c.serviceName)))
 	}
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	service.Namespace = api.OperandNamespace()
 
 	return service
 }
 
 func (c *ServiceSyncController) getRedirectService() *corev1.Service {
 	service := resourceread.ReadServiceV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/services/%s-redirect-service.yaml", c.serviceName)))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	service.Namespace = api.OperandNamespace()
 
 	return service
 }

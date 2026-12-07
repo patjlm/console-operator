@@ -93,7 +93,7 @@ func NewOIDCSetupController(
 
 		externalOIDCFeatureEnabled: externalOIDCFeatureEnabled,
 
-		authStatusHandler: status.NewAuthStatusHandler(authenticationClient, api.OpenShiftConsoleName, api.TargetNamespace, api.OpenShiftConsoleOperator),
+		authStatusHandler: status.NewAuthStatusHandler(authenticationClient, api.OpenShiftConsoleName, api.ConfigClusterConsoleNamespace, api.OpenShiftConsoleOperator),
 	}
 	return factory.New().
 		WithSync(c.sync).
@@ -207,7 +207,7 @@ func oidcOwnerRefs(operatorConfig *operatorv1.Console, existingTarget *corev1.Co
 }
 
 func (c *oidcSetupController) syncAuthTypeOIDC(ctx context.Context, authnConfig *configv1.Authentication, operatorConfig *operatorv1.Console, recorder events.Recorder) error {
-	oidcProvider, clientConfig := authnsub.GetOIDCClientConfig(authnConfig, api.TargetNamespace, api.OpenShiftConsoleName)
+	oidcProvider, clientConfig := authnsub.GetOIDCClientConfig(authnConfig, api.ConfigClusterConsoleNamespace, api.OpenShiftConsoleName)
 	if clientConfig == nil {
 		c.authStatusHandler.WithCurrentOIDCClient("")
 		c.authStatusHandler.Unavailable("OIDCClientConfig", "no OIDC client found")
@@ -224,7 +224,7 @@ func (c *oidcSetupController) syncAuthTypeOIDC(ctx context.Context, authnConfig 
 		return nil
 	}
 
-	clientSecret, err := c.targetNSSecretsLister.Secrets(api.TargetNamespace).Get("console-oauth-config")
+	clientSecret, err := c.targetNSSecretsLister.Secrets(api.OperandNamespace()).Get("console-oauth-config")
 	if err != nil {
 		c.authStatusHandler.Degraded("OIDCClientSecretGet", err.Error())
 		return err
@@ -238,13 +238,13 @@ func (c *oidcSetupController) syncAuthTypeOIDC(ctx context.Context, authnConfig 
 
 		// the target may already exist with owner references from a previous
 		// single-API deployment on this cluster
-		existingTarget, _ := c.targetNSConfigMapLister.ConfigMaps(api.TargetNamespace).Get(caCM.Name)
+		existingTarget, _ := c.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(caCM.Name)
 
 		_, _, err = resourceapply.SyncPartialConfigMap(ctx,
 			c.configMapClient,
 			recorder,
 			caCM.Namespace, caCM.Name,
-			api.TargetNamespace, caCM.Name,
+			api.OperandNamespace(), caCM.Name,
 			sets.New[string]("ca-bundle.crt"),
 			oidcOwnerRefs(operatorConfig, existingTarget))
 		if err != nil {
@@ -270,7 +270,7 @@ func (c *oidcSetupController) syncAuthTypeOIDC(ctx context.Context, authnConfig 
 // and also whether the resource versions for the oauth secret and server CA trust configmap match
 // the deployment.
 func (c *oidcSetupController) checkClientConfigStatus(authnConfig *configv1.Authentication, clientSecret *corev1.Secret) (bool, string, error) {
-	depl, err := c.targetNSDeploymentsLister.Deployments(api.OpenShiftConsoleNamespace).Get(api.OpenShiftConsoleDeploymentName)
+	depl, err := c.targetNSDeploymentsLister.Deployments(api.OperandNamespace()).Get(api.OpenShiftConsoleDeploymentName)
 	if err != nil {
 		return false, "", err
 	}
@@ -290,7 +290,7 @@ func (c *oidcSetupController) checkClientConfigStatus(authnConfig *configv1.Auth
 			return deplAvailableUpdated, "", nil
 		}
 
-		serverCAConfig, err := c.targetNSConfigMapLister.ConfigMaps(api.OpenShiftConsoleNamespace).Get(serverCAConfigName)
+		serverCAConfig, err := c.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(serverCAConfigName)
 		if err != nil {
 			return false, "", err
 		}

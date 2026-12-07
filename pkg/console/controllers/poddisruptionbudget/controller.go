@@ -107,7 +107,7 @@ func (c *PodDisruptionBudgetController) Sync(ctx context.Context, controllerCont
 
 // Remove the PDB instance the controller is managing
 func (c *PodDisruptionBudgetController) removePodDisruptionBudget(ctx context.Context) error {
-	err := c.pdbClient.PodDisruptionBudgets(api.OpenShiftConsoleNamespace).Delete(ctx, c.pdbName, metav1.DeleteOptions{})
+	err := c.pdbClient.PodDisruptionBudgets(api.OperandNamespace()).Delete(ctx, c.pdbName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -117,5 +117,8 @@ func (c *PodDisruptionBudgetController) removePodDisruptionBudget(ctx context.Co
 // Load manifests and create the PDBs
 func (c *PodDisruptionBudgetController) getDefaultPodDisruptionBudget() *v1.PodDisruptionBudget {
 	pdb := resourceread.ReadPodDisruptionBudgetV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/pdb/%s-pdb.yaml", c.pdbName)))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	pdb.Namespace = api.OperandNamespace()
 	return pdb
 }

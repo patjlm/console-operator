@@ -57,7 +57,7 @@ func NewCLIOIDCClientStatusController(
 ) factory.Controller {
 	c := &cliOIDCClientStatusController{
 		authnLister:                authnInformer.Lister(),
-		authStatusHandler:          status.NewAuthStatusHandler(authenticationClient, api.CLIOIDCClientComponentName, api.TargetNamespace, "CLIOIDCClientStatusController"),
+		authStatusHandler:          status.NewAuthStatusHandler(authenticationClient, api.CLIOIDCClientComponentName, api.ConfigClusterConsoleNamespace, "CLIOIDCClientStatusController"),
 		externalOIDCFeatureEnabled: externalOIDCFeatureEnabled,
 		operatorClient:             operatorClient,
 	}
@@ -146,7 +146,7 @@ func (c *cliOIDCClientStatusController) HandleManaged(ctx context.Context) error
 }
 
 func (c *cliOIDCClientStatusController) syncOIDCCLient(authnConfig *configv1.Authentication) error {
-	_, clientConfig := authnsub.GetOIDCClientConfig(authnConfig, api.TargetNamespace, api.CLIOIDCClientComponentName)
+	_, clientConfig := authnsub.GetOIDCClientConfig(authnConfig, api.ConfigClusterConsoleNamespace, api.CLIOIDCClientComponentName)
 	if clientConfig == nil {
 		c.authStatusHandler.WithCurrentOIDCClient("")
 		c.authStatusHandler.Unavailable("CLIOIDCClientStatus", "no CLI OIDC client spec found")

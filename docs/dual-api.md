@@ -17,6 +17,7 @@ cluster-network-operator's `--extra-clusters` pattern.
 ```
 --config-kubeconfig=<path>      # API serving CRs and cluster config; empty = in-cluster
 --deployment-kubeconfig=<path>  # API receiving operand workloads; empty = in-cluster
+--operand-namespace=<name>      # operand namespace; see "Operand namespace" below
 ```
 
 - Both flags default to empty (in-cluster configuration).
@@ -26,6 +27,49 @@ cluster-network-operator's `--extra-clusters` pattern.
 - With both flags unset, the same REST config pointers reach the same client
   constructors as before and the two internal kube clients alias one
   instance; single-cluster behavior is unchanged.
+
+## Operand namespace
+
+The operand namespace — where the deployment API receives the console
+Deployment, Services, ConfigMaps, Secrets, ServiceAccounts, PDBs and Routes
+— is resolved in this order:
+
+1. the `--operand-namespace` flag;
+2. the `OPERAND_NAMESPACE` environment variable, which deployers set via
+   the downward API (`fieldRef: metadata.namespace`) so that on a hosted
+   control plane the operand lands in the operator's own HCP namespace
+   with no flag at all;
+3. the `openshift-console` constant (default). The constant fallback
+   preserves single-cluster behavior exactly: the operator's own namespace
+   is `openshift-console-operator`, never the operand namespace, so the env
+   var is only present where a deployer deliberately set it.
+
+Multiple hosted clusters share one management cluster; a fixed
+`openshift-console` operand namespace would collide across hosted control
+planes, which is why the parameterization exists.
+
+**Identity does not follow the operand namespace.** The bridge's identity in
+the config cluster is pinned to `openshift-console`
+(`api.ConfigClusterConsoleNamespace`): the `ComponentNamespace` written to
+`Authentication.status.oidcClients`, the namespace its
+`GetOIDCClientConfig` lookups match against, and the guest `console`
+ServiceAccount the OIDC token-minter targets. Registering that identity in a
+parameterized namespace would break OIDC. Concretely: OIDC client config
+lookups and Authentication status writes stay `openshift-console` while
+operand objects move to the parameterized namespace.
+
+Caveats:
+
+- **Default route hostname derives from the namespace**
+  (`console-<namespace>.<domain>`, externally visible). Renaming the
+  operand namespace therefore renames the default route host wherever
+  routes are managed (single-cluster mode with a renamed namespace; dual
+  mode gates routes off anyway).
+- `ClusterOperator/console` related objects reference the operand
+  namespace. In dual mode the status is written to the config cluster,
+  where that namespace may not exist; the reference is informational only.
+- The deployment-cluster Role (`examples/dual-api/role.yaml`) must be
+  applied in the parameterized namespace.
 
 ## What lives on which API
 
@@ -45,7 +89,8 @@ Config API (reads and status writes):
 - `public-console-config` in `openshift-config-managed`,
   `Authentication.status.oidcClients`, `ClusterOperator/console` status
 
-Deployment API (operand workloads, all in `openshift-console`):
+Deployment API (operand workloads, all in the operand namespace —
+`openshift-console` by default, see "Operand namespace"):
 
 - Deployment `console` and `downloads`, Services, ConfigMaps
   (`console-config`, `service-ca`, `trusted-ca-bundle`, the copied OIDC CA),
@@ -62,14 +107,15 @@ Deployment API (operand workloads, all in `openshift-console`):
   existing operands are stripped.
 - **Route and health-check controllers are disabled.** Route hostnames and
   certificates derive from config-side `Ingress` and `IngressController`
-  objects but Routes are exposure objects on the deployment cluster; whoever
-  deploys the operand there owns its Routes (the HyperShift control-plane
-  operator does). No Routes are created or updated in dual mode, but the
-  deployment identity still needs **read-only** `route.openshift.io`
-  access (`get`/`list`/`watch` in the operand namespace): the console
-  operator, OAuthClients and CLI-downloads controllers watch Routes to
-  discover hostnames, and a controller whose informer cannot sync exits the
-  process after its cache-sync timeout. Because no route controller computes the
+  objects but Routes are exposure objects on the deployment cluster;
+  whoever deploys the operand there owns its Routes (the HyperShift
+  control-plane operator does). No Routes are created or updated in dual
+  mode, but the deployment identity still needs **read-only**
+  `route.openshift.io` access (`get`/`list`/`watch` in the operand
+  namespace): the console operator, OAuthClients and CLI-downloads
+  controllers watch Routes to discover hostnames, and a controller whose
+  informer cannot sync exits the process after its cache-sync timeout — see
+  `examples/dual-api/role.yaml`. Because no route controller computes the
   console URL anymore, `spec.ingress.consoleURL` on the Console CR must be
   set by the deployer — without it the main sync loop exits early and no
   operand is applied.
@@ -154,7 +200,8 @@ leader election falls back to HA values. Harmless.
 
 ## Scope
 
-This is stage 1: dual kubeconfig APIs only. The operand namespace stays
-`openshift-console`, and the operand is still deployed as an in-cluster
-workload on the deployment API. Stage 2 (operand-namespace
-parameterization, HyperShift wiring) is tracked separately.
+Stage 1 (dual kubeconfig APIs) and stage 2 (operand-namespace
+parameterization with the identity-literal split) are included here. The
+operand is still deployed as an in-cluster workload on the deployment API;
+HyperShift control-plane placement (off-cluster bridge, provided TLS,
+scheduling inputs) is tracked separately.

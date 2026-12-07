@@ -287,6 +287,9 @@ func ConsoleConfigMapStub() *corev1.ConfigMap {
 func Stub() *corev1.ConfigMap {
 	configMap := ConsoleConfigMapStub()
 	configMap.Name = api.OpenShiftConsoleConfigMapName
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	configMap.Namespace = api.OperandNamespace()
 	return configMap
 }
 

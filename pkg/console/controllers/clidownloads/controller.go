@@ -149,7 +149,7 @@ func (c *CLIDownloadsSyncController) Sync(ctx context.Context, controllerContext
 			activeRouteName = api.OpenshiftDownloadsCustomRouteName
 		}
 
-		downloadsRoute, downloadsRouteErr := c.routeLister.Routes(api.TargetNamespace).Get(activeRouteName)
+		downloadsRoute, downloadsRouteErr := c.routeLister.Routes(api.OperandNamespace()).Get(activeRouteName)
 		if downloadsRouteErr != nil {
 			return downloadsRouteErr
 		}

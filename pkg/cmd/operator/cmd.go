@@ -16,7 +16,7 @@ import (
 
 func NewOperator() *cobra.Command {
 
-	var configKubeconfig, deploymentKubeconfig string
+	var configKubeconfig, deploymentKubeconfig, operandNamespace string
 
 	cmd := controllercmd.
 		NewControllerCommandConfig(
@@ -28,6 +28,7 @@ func NewOperator() *cobra.Command {
 				return starter.RunOperator(ctx, controllerContext, starter.DualAPIOptions{
 					ConfigKubeconfig:     configKubeconfig,
 					DeploymentKubeconfig: deploymentKubeconfig,
+					OperandNamespace:     operandNamespace,
 				})
 			},
 			clock.RealClock{}).
@@ -43,5 +44,7 @@ func NewOperator() *cobra.Command {
 		"Path to a kubeconfig file for the API server serving custom resources and cluster configuration. Empty uses the in-cluster configuration.")
 	cmd.Flags().StringVar(&deploymentKubeconfig, "deployment-kubeconfig", "",
 		"Path to a kubeconfig file for the API server receiving the console operand workloads. Empty uses the in-cluster configuration.")
+	cmd.Flags().StringVar(&operandNamespace, "operand-namespace", "",
+		"Namespace the console operand workloads are applied to. Empty falls back to the OPERAND_NAMESPACE environment variable, then to openshift-console. Identity references (Authentication.status.oidcClients) stay pinned to openshift-console on the config cluster; OAuthClient is cluster-scoped and has no namespace.")
 	return cmd
 }

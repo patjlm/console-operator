@@ -219,7 +219,7 @@ func (b *ConsoleServerCLIConfigBuilder) AuthConfig(authnConfig *configv1.Authent
 			return b
 		}
 
-		oidcProvider, oidcConfig := authconfigsub.GetOIDCClientConfig(authnConfig, api.TargetNamespace, api.OpenShiftConsoleName)
+		oidcProvider, oidcConfig := authconfigsub.GetOIDCClientConfig(authnConfig, api.ConfigClusterConsoleNamespace, api.OpenShiftConsoleName)
 		if oidcConfig == nil {
 			b.authType = "disabled"
 			return b

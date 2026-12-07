@@ -96,7 +96,7 @@ func (c *oauthClientSecretController) sync(ctx context.Context, syncCtx factory.
 
 	statusHandler := status.NewStatusHandler(c.operatorClient)
 
-	clientSecret, err := c.targetNSSecretsLister.Secrets(api.TargetNamespace).Get("console-oauth-config")
+	clientSecret, err := c.targetNSSecretsLister.Secrets(api.OperandNamespace()).Get("console-oauth-config")
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
@@ -118,7 +118,7 @@ func (c *oauthClientSecretController) sync(ctx context.Context, syncCtx factory.
 			secretString = crypto.Random256BitsString()
 		}
 	case configv1.AuthenticationTypeOIDC:
-		_, clientConfig := authnsub.GetOIDCClientConfig(authConfig, api.TargetNamespace, api.OpenShiftConsoleName)
+		_, clientConfig := authnsub.GetOIDCClientConfig(authConfig, api.ConfigClusterConsoleNamespace, api.OpenShiftConsoleName)
 		if clientConfig == nil {
 			// no config, flush the condition and return
 			statusHandler.AddConditions(status.HandleProgressingOrDegraded("OAuthClientSecretSync", "", nil))
@@ -159,7 +159,7 @@ func (c *oauthClientSecretController) syncSecret(ctx context.Context, clientSecr
 		return err
 	}
 
-	secret, err := c.targetNSSecretsLister.Secrets(api.TargetNamespace).Get("console-oauth-config")
+	secret, err := c.targetNSSecretsLister.Secrets(api.OperandNamespace()).Get("console-oauth-config")
 	if apierrors.IsNotFound(err) || secretsub.GetSecretString(secret) != clientSecret {
 		err = util.RetryOnTransientError(func() error {
 			_, _, e := resourceapply.ApplySecret(ctx, c.secretsClient, recorder, secretsub.DefaultSecret(operatorConfig, clientSecret))

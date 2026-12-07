@@ -87,6 +87,9 @@ func DefaultDeployment(
 	}
 
 	deployment := resourceread.ReadDeploymentV1OrDie(bindata.MustAsset("assets/deployments/console-deployment.yaml"))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	deployment.Namespace = api.OperandNamespace()
 	withReplicas(deployment, infrastructureConfig)
 	withAffinity(deployment, infrastructureConfig, "ui")
 	withStrategy(deployment, infrastructureConfig)
@@ -123,6 +126,9 @@ func DefaultDownloadsDeployment(
 	downloadsDeployment := resourceread.ReadDeploymentV1OrDie(
 		bindata.MustAsset("assets/deployments/downloads-deployment.yaml"),
 	)
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	downloadsDeployment.Namespace = api.OperandNamespace()
 	withReplicas(downloadsDeployment, infrastructureConfig)
 	withAffinity(downloadsDeployment, infrastructureConfig, "downloads")
 	withStrategy(downloadsDeployment, infrastructureConfig)
