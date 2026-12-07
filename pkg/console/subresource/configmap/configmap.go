@@ -14,6 +14,7 @@ import (
 	routev1 "github.com/openshift/api/route/v1"
 	"github.com/openshift/console-operator/bindata"
 	"github.com/openshift/console-operator/pkg/api"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/subresource/consoleserver"
 	infrastructuresub "github.com/openshift/console-operator/pkg/console/subresource/infrastructure"
 	"github.com/openshift/console-operator/pkg/console/subresource/util"
@@ -54,12 +55,21 @@ func DefaultConfigMap(
 	tlsMinVersion configv1.TLSProtocolVersion,
 	tlsCiphers []string,
 	tlsGroups []string,
+	// placement mode (nil leaves the default behavior unchanged)
+	placementOpts *placement.Options,
+	// the operand OAuth client secret: its existence is the single check
+	// both the config's clientSecretFile and the deployment's
+	// /var/oauth-config volume are based on (nil = missing; placement mode
+	// only — cluster mode requires it and never sees nil here)
+	oAuthClientSecret *corev1.Secret,
 ) (consoleConfigMap *corev1.ConfigMap, unsupportedOverridesHaveMerged bool, err error) {
 
 	apiServerURL := infrastructuresub.GetAPIServerURL(infrastructureConfig)
 
 	defaultBuilder := &consoleserver.ConsoleServerCLIConfigBuilder{}
-	defaultConfig, err := defaultBuilder.Host(consoleHost).
+	defaultConfig, err := defaultBuilder.PlacementMode(placement.Enabled(placementOpts)).
+		OAuthClientSecretMissing(oAuthClientSecret == nil).
+		Host(consoleHost).
 		LogoutURL(defaultLogoutURL).
 		Brand(DEFAULT_BRAND).
 		DocURL(DefaultDocURL()).
@@ -84,7 +94,9 @@ func DefaultConfigMap(
 	if activeConsoleRoute != nil {
 		userDefinedBuilder = userDefinedBuilder.CustomHostnameRedirectPort(isCustomRoute(activeConsoleRoute))
 	}
-	userDefinedConfig, err := userDefinedBuilder.Host(consoleHost).
+	userDefinedConfig, err := userDefinedBuilder.PlacementMode(placement.Enabled(placementOpts)).
+		OAuthClientSecretMissing(oAuthClientSecret == nil).
+		Host(consoleHost).
 		LogoutURL(consoleConfig.Spec.Authentication.LogoutRedirect).
 		Brand(operatorConfig.Spec.Customization.Brand).
 		DocURL(operatorConfig.Spec.Customization.DocumentationBaseURL).

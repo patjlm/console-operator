@@ -86,7 +86,9 @@ func withPlacementScheduling(deployment *appsv1.Deployment, scheduling *placemen
 	// no imagePullSecrets in the HCP namespace (401 ErrImagePull), while the
 	// namespace default SA inherits the CPO pull secret. Neither the bridge
 	// nor the download-server needs a management-cluster API identity, so
-	// the pods run on the default SA with the token not mounted.
+	// the pods run on the default SA with the token not mounted (the
+	// downloads pod re-enables the mount when its oauth-proxy TLS sidecar is
+	// present — see withDownloadsPlacement).
 	podSpec.ServiceAccountName = ""
 	// the manifests carry the deprecated serviceAccount alias too; the API
 	// server defaults serviceAccountName from it, so clearing only
@@ -426,6 +428,16 @@ func withDownloadsPlacement(deployment *appsv1.Deployment, opts *placement.Optio
 		// certificate covers exactly its own hostname.
 		deployment.Spec.Template.Spec.Containers = append(deployment.Spec.Template.Spec.Containers,
 			downloadsTLSProxySidecar(oauthProxyImage, placement.EffectiveDownloadsServingCertSecretName(opts)))
+		// The oauth-proxy sidecar unconditionally builds a Kubernetes
+		// client at startup (its OpenShift provider resolves the review URL
+		// and watches the OAuth serving cert), and the in-cluster service
+		// account is the only client source it has — without the mounted
+		// token it exits with "unable to load OpenShift configuration"
+		// before ever serving. Authentication is bypassed for every path
+		// (-skip-auth-regex=^/), so the token only enables client
+		// construction; the bridge pod keeps its token unmounted.
+		automount := true
+		deployment.Spec.Template.Spec.AutomountServiceAccountToken = &automount
 		defaultMode := int32(secretDefaultMode)
 		deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes,
 			corev1.Volume{

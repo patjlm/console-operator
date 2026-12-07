@@ -64,7 +64,7 @@ hostname now (see the Downloads row below).
 | Bridge mode | off-cluster: guest kube-apiserver endpoint from the scheduling template (default: the in-namespace `kube-apiserver.<hcp-ns>.svc:6443` service), public endpoint from config-API Infrastructure, thanos/alertmanager off-cluster URLs, bearer-token-file from the token-minter sidecar |
 | External URLs | operator-side flags win over the guest CR fields (see guardrails) |
 | Operand scheduling | operator-side template (see below), not guest-Infrastructure-derived |
-| Operand ServiceAccounts | none created; pods run on the namespace `default` SA with `automountServiceAccountToken: false` |
+| Operand ServiceAccounts | none created; pods run on the namespace `default` SA. The bridge pod sets `automountServiceAccountToken: false`; the downloads pod automounts its token only when the oauth-proxy TLS sidecar is present (the proxy builds a Kubernetes client at startup and the in-cluster token is its only client source; auth is bypassed for every path, so the token enables client construction only) |
 | Downloads | oauth-proxy TLS sidecar on :8443 → 127.0.0.1:8080 mounting its **own** serving-cert secret (`--downloads-serving-cert-secret`, default `console-downloads-serving-cert`; the console secret stays on the bridge); download-server pinned to UID 1001 with 6Gi ephemeral-storage. Setting `--downloads-url` without `OAUTH_PROXY_IMAGE` fails at startup (nothing else can terminate the https URL). Each certificate covers exactly its own hostname: both endpoints can share one router LB IP behind SNI-routed TLS passthrough, and browsers HTTP/2-coalesce same-IP connections — a certificate validating both origins lets a downloads request ride the console connection and land on the bridge's auth flow (missing_state). The sidecar runs `-provider=openshift` with `-skip-auth-regex=^/` (a pure TLS terminator): openshift is the only provider value the proxy recognizes, and its `Complete()` unconditionally starts a ConfigMap informer on `openshift-config-managed/oauth-serving-cert` — on a non-OpenShift management cluster that informer has no RBAC and its reflector logs a forbidden error roughly every 45s. Accepted deliberately: no provider-less mode exists in the proxy source, and the RBAC alternative would have the operator create a foreign namespace and role on the management cluster (platform territory; the namespace does not even exist on GKE-style hosts). The spam is log noise only — TLS termination is unaffected |
 | Owner references | none (dual-mode gate) |
 
@@ -239,14 +239,58 @@ downloads hostname; `--downloads-serving-cert-secret` names it, default
   the `console-scheduling` template, the router Routes and the
   router → console:8443 NetworkPolicy, management-side RBAC (the
   `examples/dual-api/` Role applied in the HCP namespace), and the
-  guest-side OIDC client secret (see below).
+  guest-side OIDC client registration on the Authentication CR (the
+  client secret itself is carried by the operator; see the next
+  section).
+
+## OAuth client secret carry
+
+The console bridge consumes the OAuth client credentials from the
+`console-oauth-config` Secret in the operand namespace (volume
+`/var/oauth-config`, key `clientSecret`). In placement mode the source of
+truth is the guest: the console's client registration in
+`Authentication.spec.oidcProviders[].oidcClients[]`
+(componentNamespace `openshift-console`, componentName `console`) with its
+client secret in a Secret of the guest `openshift-config` namespace (key
+`clientSecret`). The `oauthclientsecret` controller carries exactly that
+value across the two APIs — same direction as the config→deployment
+ConfigMap copies (`oauth-serving-cert`, `default-ingress-cert`): the read
+is served by the config-side informers, the write by the deployment
+client, so the copy is the operand-side object.
+
+Two properties make the carry safe:
+
+- **Restart on change**: the deployment carries
+  `console.openshift.io/oauth-secret-version` with the operand-side copy's
+  resource version and the bridge reads the secret file only at startup;
+  a changed secret value rolls the pod through the annotation. This works
+  unchanged for the cross-API copy — the annotation tracks the
+  deployment-side resource version, which changes only when the applied
+  content changes. The `oidcsetup` controller reports the setup Available
+  only once the running deployment carries the current version.
+- **Fail-soft before the registration exists**: until the guest registers
+  the console client, there is no secret to copy. The sync loop does not
+  block on the missing operand secret; the console-config serves
+  `authType: disabled` and omits the `clientSecretFile` (the bridge reads
+  that file unconditionally whenever the config references it), and the
+  deployment omits the `/var/oauth-config` volume — so the bridge runs
+  without an authenticator. While the registration exists but its
+  runtime credential has not landed yet, the wait is surfaced as a
+  **Degraded** condition (reason `MissingOIDCClientCredential`) — not
+  Progressing — so an admin watching the CR conditions sees it. When
+  the registration appears, the landed
+  secret re-triggers the sync and the config and deployment regain the
+  file and volume, rolling the pod as above. The `oidcsetup` controller
+  performs the `Authentication.status.oidcClients` pre-registration the
+  CRD's CEL rule requires before the spec entry can be written, reading
+  the management state through the placement clamp like every other
+  controller.
+
+The registration itself (client ID, client secret, redirect URI) is
+admin/CPO input on the guest; the operator only reads and carries it.
+
 ## Caveats
 
-- **OIDC client secret carry is out of scope** (a later PR). The
-  `oauthclientsecret` controller copies the secret referenced by the
-  Authentication CR's OIDC client config from the guest `openshift-config`
-  namespace into the operand `console-oauth-config` secret, which works in
-  dual mode — test with a manually applied secret, as the experiment did.
 - **Thanos/Alertmanager off-cluster URLs are fixed** to the guest service
   DNS names (`thanos-querier.openshift-monitoring.svc:9091`,
   `alertmanager-main.openshift-monitoring.svc:9094`), reached through the

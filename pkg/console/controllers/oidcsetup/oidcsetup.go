@@ -307,10 +307,17 @@ func (c *oidcSetupController) checkClientConfigStatus(authnConfig *configv1.Auth
 // determining the operator's management state
 // TODO: extract this logic to where it can be used for all controllers
 func (c *oidcSetupController) handleManaged() (bool, error) {
-	operatorSpec, _, _, err := c.operatorClient.GetOperatorState()
+	// read through the console operator lister (not the generic operator
+	// client) so the placement-mode sanitizing wrapper is honored: the guest
+	// Console CR's managementState must not disable the OIDC status
+	// registration (the Authentication CRD's CEL rule requires the
+	// status.oidcClients entry before the spec one, so skipping this
+	// controller would wedge the whole OIDC client registration)
+	operatorConfig, err := c.consoleOperatorLister.Get("cluster")
 	if err != nil {
 		return false, fmt.Errorf("failed to retrieve operator config: %w", err)
 	}
+	operatorSpec := &operatorConfig.Spec
 
 	switch managementState := operatorSpec.ManagementState; managementState {
 	case operatorv1.Managed:

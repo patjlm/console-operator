@@ -315,7 +315,7 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		oidcConfigMapClient,
 		cl.configInformers.Config().V1().Authentications(),
 		cl.configClient.ConfigV1().Authentications(),
-		cl.operatorConfigInformers.Operator().V1().Consoles(),
+		consoleInformer, // OperatorConfig (sanitized in placement mode)
 		cl.kubeInformersConfigNamespaced.Core().V1().ConfigMaps(),
 		cl.kubeInformersNamespaced.Core().V1().Secrets(),
 		cl.kubeInformersNamespaced.Core().V1().ConfigMaps(),

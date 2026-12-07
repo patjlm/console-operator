@@ -41,6 +41,7 @@ import (
 	"github.com/openshift/console-operator/pkg/console/metrics"
 	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/status"
+	authnsub "github.com/openshift/console-operator/pkg/console/subresource/authentication"
 	configmapsub "github.com/openshift/console-operator/pkg/console/subresource/configmap"
 	deploymentsub "github.com/openshift/console-operator/pkg/console/subresource/deployment"
 	oauthsub "github.com/openshift/console-operator/pkg/console/subresource/oauthclient"
@@ -179,6 +180,49 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 
 	additionalHosts := routesub.GetAdditionalRouteHostnames(set.Ingress)
 
+	clientSecret, secErr := co.secretsLister.Secrets(api.OperandNamespace()).Get(secretsub.Stub().Name)
+	if secErr != nil {
+		// In placement mode the operand secret is a copy of the guest-side
+		// OIDC client secret (the oauthclientsecret controller carries it
+		// across the two APIs once the guest registers the console client).
+		// Until then there is nothing to copy: fail soft instead of blocking
+		// the whole operand — the console-config omits clientSecretFile and
+		// the deployment is emitted without the /var/oauth-config volume
+		// (both keyed on this same check), so the bridge runs without an
+		// authenticator. The secret appearing re-triggers this controller
+		// (the informer watches it by name) and rolls the deployment
+		// through the oauth-secret-version annotation.
+		if !(apierrors.IsNotFound(secErr) && placement.Enabled(co.placement)) {
+			statusHandler.AddConditions(status.HandleProgressingOrDegraded("OAuthClientSecretGet", "FailedGet", secErr))
+			return statusHandler.FlushAndReturn(ctx, secErr)
+		}
+		klog.V(2).Infof("placement mode: operand secret %s/%s not found yet; waiting for the guest-side OAuth client registration", api.OperandNamespace(), secretsub.Stub().Name)
+		// the crash-loop guard's surface: with an OIDC client registered
+		// but no usable runtime credential, authentication is rendered
+		// DISABLED (the bridge runs, login disabled) until the credential
+		// lands — surfaced as an explicit Degraded condition (a non-nil
+		// error through HandleProgressingOrDegraded degrades, matching
+		// upstream's severity for a missing client secret) so the state
+		// is visible on the CR
+		if authnConfig.Spec.Type == configv1.AuthenticationTypeOIDC && len(authnConfig.Spec.OIDCProviders) > 0 {
+			if _, clientConfig := authnsub.GetOIDCClientConfig(authnConfig, api.ConfigClusterConsoleNamespace, api.OpenShiftConsoleName); clientConfig != nil {
+				statusHandler.AddConditions(status.HandleProgressingOrDegraded("OAuthClientSecretGet", "MissingOIDCClientCredential",
+					fmt.Errorf("the guest OIDC client is registered but its runtime credential has not landed yet; authentication is served disabled until it does")))
+			} else {
+				statusHandler.AddConditions(status.HandleProgressingOrDegraded("OAuthClientSecretGet", "", nil))
+			}
+		} else {
+			statusHandler.AddConditions(status.HandleProgressingOrDegraded("OAuthClientSecretGet", "", nil))
+		}
+		clientSecret = nil
+	} else {
+		// upstream emits this condition unconditionally after the Get; a
+		// nil error is the healthy arm (Degraded=False/Progressing=False),
+		// which clears the MissingOIDCClientCredential fossil once the
+		// carried operand secret lands
+		statusHandler.AddConditions(status.HandleProgressingOrDegraded("OAuthClientSecretGet", "FailedGet", nil))
+	}
+
 	// In placement mode the operator-side console URL is authoritative and
 	// may carry an explicit port (a console served on a non-443 port, for
 	// example behind a port-forward); the bridge derives its OAuth redirect
@@ -191,6 +235,7 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		ctx,
 		set.Operator,
 		set.Console,
+		clientSecret,
 		set.Infrastructure,
 		set.OAuth,
 		authnConfig,
@@ -230,12 +275,6 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		if oauthServingCertErr != nil {
 			return statusHandler.FlushAndReturn(ctx, oauthServingCertErr)
 		}
-	}
-
-	clientSecret, secErr := co.secretsLister.Secrets(api.OperandNamespace()).Get(secretsub.Stub().Name)
-	statusHandler.AddConditions(status.HandleProgressingOrDegraded("OAuthClientSecretGet", "FailedGet", secErr))
-	if secErr != nil {
-		return statusHandler.FlushAndReturn(ctx, secErr)
 	}
 
 	// In placement mode the serving certificate is a provided
@@ -444,6 +483,7 @@ func (co *consoleOperator) SyncConfigMap(
 	ctx context.Context,
 	operatorConfig *operatorv1.Console,
 	consoleConfig *configv1.Console,
+	oAuthClientSecret *corev1.Secret,
 	infrastructureConfig *configv1.Infrastructure,
 	oauthConfig *configv1.OAuth,
 	authConfig *configv1.Authentication,
@@ -544,6 +584,8 @@ func (co *consoleOperator) SyncConfigMap(
 		tlsMinVersion,
 		tlsCiphers,
 		tlsGroups,
+		co.placement,
+		oAuthClientSecret,
 	)
 	if err != nil {
 		return nil, "FailedConsoleConfigBuilder", err

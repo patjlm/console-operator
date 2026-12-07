@@ -50,37 +50,46 @@ var SupportedLightspeedArchitectures = []string{"amd64"}
 //
 //	b.Host().Brand("").Config()
 type ConsoleServerCLIConfigBuilder struct {
-	host                              string
-	logoutRedirectURL                 string
-	brand                             operatorv1.Brand
-	docURL                            string
-	apiServerURL                      string
-	controlPlaneToplogy               configv1.TopologyMode
-	statusPageID                      string
-	customProductName                 string
-	devCatalogCustomization           operatorv1.DeveloperConsoleCatalogCustomization
-	projectAccess                     operatorv1.ProjectAccess
-	quickStarts                       operatorv1.QuickStarts
-	addPage                           operatorv1.AddPage
-	perspectives                      []operatorv1.Perspective
-	CAFile                            string
-	monitoring                        map[string]string
-	customHostnameRedirectPort        int
-	inactivityTimeoutSeconds          int
-	pluginsList                       map[string]string
-	pluginsOrder                      []string
-	i18nNamespaceList                 []string
-	proxyServices                     []ProxyService
-	telemetry                         map[string]string
-	releaseVersion                    string
-	nodeArchitectures                 []string
-	nodeOperatingSystems              []string
-	copiedCSVsDisabled                bool
-	oauthClientID                     string
-	oidcExtraScopes                   []string
-	oidcIssuerURL                     string
-	oidcOCLoginCommand                string
-	authType                          string
+	host                       string
+	logoutRedirectURL          string
+	brand                      operatorv1.Brand
+	docURL                     string
+	apiServerURL               string
+	controlPlaneToplogy        configv1.TopologyMode
+	statusPageID               string
+	customProductName          string
+	devCatalogCustomization    operatorv1.DeveloperConsoleCatalogCustomization
+	projectAccess              operatorv1.ProjectAccess
+	quickStarts                operatorv1.QuickStarts
+	addPage                    operatorv1.AddPage
+	perspectives               []operatorv1.Perspective
+	CAFile                     string
+	monitoring                 map[string]string
+	customHostnameRedirectPort int
+	inactivityTimeoutSeconds   int
+	pluginsList                map[string]string
+	pluginsOrder               []string
+	i18nNamespaceList          []string
+	proxyServices              []ProxyService
+	telemetry                  map[string]string
+	releaseVersion             string
+	nodeArchitectures          []string
+	nodeOperatingSystems       []string
+	copiedCSVsDisabled         bool
+	oauthClientID              string
+	oidcExtraScopes            []string
+	oidcIssuerURL              string
+	oidcOCLoginCommand         string
+	authType                   string
+	// placementMode gates the fail-soft auth emission: with no operand
+	// client secret to mount, the bridge would exit at startup (OIDC
+	// requires the credential) — so authentication is rendered disabled
+	// and the file path omitted from the config while the secret is
+	// missing (see AuthConfig and auth()).
+	placementMode bool
+	// oauthClientSecretMissing feeds the single check the config and the
+	// deployment volume are both based on: whether the operand
+	// console-oauth-config secret exists (see auth()).
 	oauthClientSecretMissing          bool
 	sessionEncryptionFile             string
 	sessionAuthenticationFile         string
@@ -201,6 +210,19 @@ func (b *ConsoleServerCLIConfigBuilder) Capabilities(capabilities []operatorv1.C
 	return b
 }
 
+func (b *ConsoleServerCLIConfigBuilder) PlacementMode(enabled bool) *ConsoleServerCLIConfigBuilder {
+	b.placementMode = enabled
+	return b
+}
+
+// OAuthClientSecretMissing records whether the operand OAuth client secret
+// is missing (placement-mode fail-soft). Only meaningful with
+// PlacementMode; cluster mode always has the secret.
+func (b *ConsoleServerCLIConfigBuilder) OAuthClientSecretMissing(missing bool) *ConsoleServerCLIConfigBuilder {
+	b.oauthClientSecretMissing = missing
+	return b
+}
+
 func (b *ConsoleServerCLIConfigBuilder) AuthConfig(authnConfig *configv1.Authentication, apiServerURL string) *ConsoleServerCLIConfigBuilder {
 	switch authnConfig.Spec.Type {
 	// We don't disable auth since the internal OAuth server is not disabled even with auth type 'None'.
@@ -222,6 +244,18 @@ func (b *ConsoleServerCLIConfigBuilder) AuthConfig(authnConfig *configv1.Authent
 
 		oidcProvider, oidcConfig := authconfigsub.GetOIDCClientConfig(authnConfig, api.ConfigClusterConsoleNamespace, api.OpenShiftConsoleName)
 		if oidcConfig == nil {
+			b.authType = "disabled"
+			return b
+		}
+
+		// crash-loop guard: the bridge requires the client credential for
+		// OIDC and exits at startup without it. When the operand secret is
+		// missing (the guest-side registration has not landed yet, or the
+		// credential was withdrawn), authentication is rendered DISABLED —
+		// the bridge runs with login disabled — and the main sync surfaces
+		// a condition for the missing credential. Never oidc without a
+		// credential.
+		if b.placementMode && b.oauthClientSecretMissing {
 			b.authType = "disabled"
 			return b
 		}
@@ -479,6 +513,17 @@ func (b *ConsoleServerCLIConfigBuilder) auth() Auth {
 		InactivityTimeoutSeconds: b.inactivityTimeoutSeconds,
 		OIDCExtraScopes:          b.oidcExtraScopes,
 		OIDCOCLoginCommand:       b.oidcOCLoginCommand,
+	}
+	// Fail-soft in placement mode: while the operand secret is missing
+	// there is nothing behind /var/oauth-config, and the bridge reads the
+	// file whenever the config references it. Authentication is rendered
+	// disabled on the same condition (see AuthConfig), and the config and
+	// the deployment volume are based on the SAME check — whether the
+	// operand secret exists (withConsoleVolumes drops the /var/oauth-config
+	// volume on it) — so they can never disagree. Cluster mode is
+	// unchanged.
+	if b.placementMode && b.oauthClientSecretMissing {
+		conf.ClientSecretFile = ""
 	}
 	if len(b.logoutRedirectURL) > 0 {
 		conf.LogoutRedirect = b.logoutRedirectURL

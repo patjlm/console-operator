@@ -194,12 +194,12 @@ func TestDefaultDeployment(t *testing.T) {
 	withConsoleContainerImage(consoleDeploymentTemplate, consoleOperatorConfig, proxyConfig, nil)
 	withConsoleVolumes(consoleDeploymentTemplate, &corev1.ConfigMap{
 		Data: map[string]string{"ca-bundle.crt": "test"},
-	}, nil, trustedCAConfigMapEmpty, nil, &operatorsv1.ConsoleCustomization{}, nil, nil)
+	}, nil, trustedCAConfigMapEmpty, nil, nil, &operatorsv1.ConsoleCustomization{}, nil, nil)
 	consoleDeploymentContainer := consoleDeploymentTemplate.Spec.Template.Spec.Containers[0]
 	consoleDeploymentVolumes := consoleDeploymentTemplate.Spec.Template.Spec.Volumes
 	withConsoleVolumes(consoleDeploymentTemplate, &corev1.ConfigMap{
 		Data: map[string]string{"ca-bundle.crt": "test"},
-	}, nil, trustedCAConfigMapSet, nil, &operatorsv1.ConsoleCustomization{}, nil, nil)
+	}, nil, trustedCAConfigMapSet, nil, nil, &operatorsv1.ConsoleCustomization{}, nil, nil)
 	consoleDeploymentContainerTrusted := consoleDeploymentTemplate.Spec.Template.Spec.Containers[0]
 	consoleDeploymentVolumesTrusted := consoleDeploymentTemplate.Spec.Template.Spec.Volumes
 
@@ -1497,6 +1497,7 @@ func TestWithConsoleVolumes(t *testing.T) {
 				nil,
 				tt.args.trustedCAConfigMap,
 				tt.args.sessionSecret,
+				nil, // oAuthClientSecret (placement-only nil path)
 				tt.args.customization,
 				nil,
 				nil,

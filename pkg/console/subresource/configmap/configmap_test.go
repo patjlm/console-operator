@@ -1384,12 +1384,14 @@ providers: {}
 				tt.args.copiedCSVsDisabled,
 				tt.args.telemetryConfig,
 				tt.args.rt.Spec.Host,
-				false,      // techPreviewEnabled - default to false for tests
-				false,      // olmLifecycleMetadataEnabled - default to false for tests
-				nil,        // additionalHosts
-				"",         // tlsMinVersion - empty for legacy tests
-				[]string{}, // tlsCiphers - empty for legacy tests
-				nil,        // tlsGroups - empty for legacy tests
+				false,            // techPreviewEnabled - default to false for tests
+				false,            // olmLifecycleMetadataEnabled - default to false for tests
+				nil,              // additionalHosts
+				"",               // tlsMinVersion - empty for legacy tests
+				[]string{},       // tlsCiphers - empty for legacy tests
+				nil,              // tlsGroups - empty for legacy tests
+				nil,              // placement - default (non-placement) behavior
+				&corev1.Secret{}, // operand OAuth client secret exists
 			)
 
 			// marshall the exampleYaml to map[string]interface{} so we can use it in diff below

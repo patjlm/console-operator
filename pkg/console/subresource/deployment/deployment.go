@@ -130,6 +130,7 @@ func DefaultDeployment(
 		authServerCAConfigMap,
 		trustedCAConfigMap,
 		sessionSecret,
+		oAuthClientSecret,
 		&operatorConfig.Spec.Customization,
 		placementOpts,
 		scheduling,
@@ -321,13 +322,22 @@ func withConsoleAnnotations(
 	if placement.Enabled(placementOpts) {
 		servingCertRV = ""
 	}
+	// The OAuth client secret rv rolls the deployment when the secret
+	// content changes (the bridge reads the file only at startup). A nil
+	// secret (placement mode before the guest-side client registration
+	// exists) keeps the annotation key with a constant empty value, so the
+	// secret landing later is a template change and triggers the rollout.
+	oauthSecretRV := ""
+	if oAuthClientSecret != nil {
+		oauthSecretRV = oAuthClientSecret.GetResourceVersion()
+	}
 	deployment.ObjectMeta.Annotations = map[string]string{
 		configMapResourceVersionAnnotation:            configMapContentHash(consoleConfigMap),
 		serviceCAConfigMapResourceVersionAnnotation:   configMapContentHash(serviceCAConfigMap),
 		trustedCAConfigMapResourceVersionAnnotation:   configMapContentHash(trustedCAConfigMap),
 		proxyConfigResourceVersionAnnotation:          proxyConfig.GetResourceVersion(),
 		infrastructureConfigResourceVersionAnnotation: infrastructureConfig.GetResourceVersion(),
-		secretResourceVersionAnnotation:               oAuthClientSecret.GetResourceVersion(),
+		secretResourceVersionAnnotation:               oauthSecretRV,
 		consoleImageAnnotation:                        util.GetImageEnv("CONSOLE_IMAGE"),
 		servingCertSecretResourceVersionAnnotation:    servingCertRV,
 	}
@@ -353,6 +363,7 @@ func withConsoleVolumes(
 	authServerCAConfigMap *corev1.ConfigMap,
 	trustedCAConfigMap *corev1.ConfigMap,
 	sessionSecret *corev1.Secret,
+	oAuthClientSecret *corev1.Secret,
 	customization *operatorv1.ConsoleCustomization,
 	placementOpts *placement.Options,
 	scheduling *placement.Scheduling,
@@ -361,6 +372,15 @@ func withConsoleVolumes(
 
 	if placement.Enabled(placementOpts) {
 		volumeConfigs = withPlacementVolumeConfig(volumeConfigs, placementOpts, scheduling)
+		// Fail-soft while the guest-side OAuth client registration is
+		// missing: the operand secret does not exist yet and the bridge runs
+		// with authType disabled, so the /var/oauth-config volume is dropped
+		// rather than leaving the pod in ContainerCreating. When the
+		// oauthclientsecret controller lands the secret, the volume returns
+		// and the oauth-secret-version annotation rolls the deployment.
+		if oAuthClientSecret == nil {
+			volumeConfigs = withoutVolumeConfig(volumeConfigs, ConsoleOauthConfigName)
+		}
 	}
 
 	caBundle, caBundleExists := trustedCAConfigMap.Data["ca-bundle.crt"]
@@ -718,6 +738,16 @@ func defaultVolumeConfig() []volumeConfig {
 			isEmptyDir: true,
 		},
 	}
+}
+
+func withoutVolumeConfig(volumeConfigs []volumeConfig, name string) []volumeConfig {
+	filtered := make([]volumeConfig, 0, len(volumeConfigs))
+	for _, vc := range volumeConfigs {
+		if vc.name != name {
+			filtered = append(filtered, vc)
+		}
+	}
+	return filtered
 }
 
 func trustedCAVolume() volumeConfig {
