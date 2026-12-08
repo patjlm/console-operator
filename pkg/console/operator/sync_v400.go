@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	// kube
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -31,7 +33,6 @@ import (
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/resource/resourceapply"
 	"github.com/openshift/library-go/pkg/operator/resource/resourcemerge"
-	"github.com/openshift/library-go/pkg/operator/resourcesynccontroller"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
 
 	// operator
@@ -72,7 +73,22 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		consoleURL    *url.URL
 	)
 
+	// the guest custom-certificate carries run BEFORE the clamp condition
+	// is written: a rejected carry is a clamp reason (the guest's
+	// configuration is declined, not a failed sync), so it belongs on the
+	// same ConfigClamped condition as the retraction it causes
+	customCertErr, customCertErrReason, carryRejections := co.SyncCustomCert(ctx)
+	customLogosErr, customLogosErrReason := co.SyncCustomLogos(ctx, updatedOperatorConfig)
+	set.ClampReasons = append(set.ClampReasons, carryRejections...)
 	co.addPlacementClampCondition(statusHandler, controllerContext, updatedOperatorConfig, set.ClampReasons)
+	statusHandler.AddConditions(status.HandleProgressingOrDegraded("CustomCertSync", customCertErrReason, customCertErr))
+	if customCertErr != nil {
+		return statusHandler.FlushAndReturn(ctx, customCertErr)
+	}
+	statusHandler.AddConditions(status.HandleProgressingOrDegraded("CustomLogoSync", customLogosErrReason, customLogosErr))
+	if customLogosErr != nil {
+		return statusHandler.FlushAndReturn(ctx, customLogosErr)
+	}
 
 	if len(set.Operator.Spec.Ingress.ConsoleURL) == 0 {
 		clusterVersionConfig, err := co.clusterVersionLister.Get(api.VersionResourceName)
@@ -112,14 +128,12 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		consoleURL = url
 	}
 
-	authnConfig, err := co.authnConfigLister.Get(api.ConfigResourceName)
-	if err != nil {
-		return statusHandler.FlushAndReturn(ctx, err)
-	}
+	authnConfig := set.Authn
 
 	var (
 		targetNamespaceAuthServerCA *corev1.ConfigMap
 		sessionSecret               *corev1.Secret
+		err                         error
 	)
 	switch authnConfig.Spec.Type {
 	case configv1.AuthenticationTypeOIDC:
@@ -127,7 +141,11 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 			oidcProvider := authnConfig.Spec.OIDCProviders[0]
 			certAuthorityName := oidcProvider.Issuer.CertificateAuthority.Name
 			if certAuthorityName != "" {
-				targetNamespaceAuthServerCA, err = co.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(certAuthorityName)
+				// the oidcsetup controller copies the guest CA into the
+				// operand namespace: under its source name in cluster mode,
+				// under the fixed console-oidc-provider-ca in placement mode
+				// (see placement.ProviderCACopyName)
+				targetNamespaceAuthServerCA, err = co.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(placement.ProviderCACopyName(certAuthorityName, co.placement))
 				statusHandler.AddConditions(status.HandleProgressingOrDegraded("OIDCProviderTrustedAuthorityConfigGet", "FailedGet", err))
 				if err != nil {
 					return statusHandler.FlushAndReturn(ctx, err)
@@ -158,12 +176,6 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 	sessionSecret, err = co.syncSessionSecret(ctx, updatedOperatorConfig, controllerContext.Recorder())
 	if err != nil {
 		return statusHandler.FlushAndReturn(ctx, fmt.Errorf("sync session Secret: %w", err))
-	}
-
-	customLogosErr, customLogosErrReason := co.SyncCustomLogos(updatedOperatorConfig)
-	statusHandler.AddConditions(status.HandleProgressingOrDegraded("CustomLogoSync", customLogosErrReason, customLogosErr))
-	if customLogosErr != nil {
-		return statusHandler.FlushAndReturn(ctx, customLogosErr)
 	}
 
 	techPreviewEnabled, techPreviewErrReason, techPreviewErr := co.SyncTechPreview()
@@ -279,10 +291,14 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 
 	// In placement mode the serving certificate is a provided
 	// (cert-manager-managed) secret, not the service-CA-signed
-	// console-serving-cert.
+	// console-serving-cert — unless the guest custom-hostname certificate
+	// carry covers the effective console hostname, in which case the
+	// carried secret replaces it (see customcert.go for the precedence;
+	// the sanitized CR carries a custom hostname only when the carry
+	// covers it, so the two clamps agree).
 	servingCertSecretName := api.ConsoleServingCertName
 	if placement.Enabled(co.placement) {
-		servingCertSecretName = co.placement.ServingCertSecretName
+		servingCertSecretName, _ = placement.ResolveConsoleServingCert(set.Operator.Spec.Ingress.ConsoleURL, co.customCertState().Console, co.placement)
 	}
 	consoleServingCertSecret, servingCertErr := co.secretsLister.Secrets(api.OperandNamespace()).Get(servingCertSecretName)
 	statusHandler.AddConditions(status.HandleProgressingOrDegraded("ConsoleServingCertSecretGet", "FailedGet", servingCertErr))
@@ -341,7 +357,9 @@ func (co *consoleOperator) sync_v400(ctx context.Context, controllerContext fact
 		return statusHandler.FlushAndReturn(ctx, consoleConfigErr)
 	}
 
-	_, _, consolePublicConfigErr := co.SyncConsolePublicConfig(ctx, consoleURL.String(), controllerContext.Recorder())
+	// the public console-config lands in openshift-config-managed on the
+	// config API: config-anchored
+	_, _, consolePublicConfigErr := co.SyncConsolePublicConfig(ctx, consoleURL.String(), co.configRecorder)
 	statusHandler.AddCondition(status.HandleDegraded("ConsolePublicConfigMap", "FailedApply", consolePublicConfigErr))
 	if consolePublicConfigErr != nil {
 		klog.Errorf("could not update public console config status: %v", consolePublicConfigErr)
@@ -802,16 +820,19 @@ func (co *consoleOperator) SyncOLMLifecycleMetadata() (olmLifecycleMetadataEnabl
 	return false, "", nil
 }
 
-func (co *consoleOperator) SyncCustomLogos(operatorConfig *operatorv1.Console) (error, string) {
+// SyncCustomLogos validates the guest custom-logo references and copies
+// the referenced ConfigMaps into the operand namespace (see
+// UpdateCustomLogoSyncSources). Any invalid reference degrades the sync
+// before a copy or a deployment render happens.
+func (co *consoleOperator) SyncCustomLogos(ctx context.Context, operatorConfig *operatorv1.Console) (error, string) {
 	if operatorConfig.Spec.Customization.CustomLogoFile.Name != "" || operatorConfig.Spec.Customization.CustomLogoFile.Key != "" {
-		return co.SyncCustomLogoConfigMap(operatorConfig)
+		return co.SyncCustomLogoConfigMap(ctx, operatorConfig)
 	}
 
 	var (
 		aggregatedError error
 		err             error
 		reason          string
-		newSyncedLogos  []string
 	)
 	for _, logo := range operatorConfig.Spec.Customization.Logos {
 		for _, theme := range logo.Themes {
@@ -822,20 +843,17 @@ func (co *consoleOperator) SyncCustomLogos(operatorConfig *operatorv1.Console) (
 				} else {
 					aggregatedError = fmt.Errorf("%s  - %v, %s", aggregatedError.Error(), logoToSync, err.Error())
 				}
-			} else {
-				newSyncedLogos = append(newSyncedLogos, logoToSync.Name)
 			}
 		}
 	}
 	if aggregatedError != nil {
 		return aggregatedError, reason
 	}
-	slices.Sort(newSyncedLogos)
-	return co.UpdateCustomLogoSyncSources(newSyncedLogos)
+	return co.UpdateCustomLogoSyncSources(ctx, &operatorConfig.Spec.Customization)
 }
 
 // TODO remove deprecated CustomLogoFile API
-func (co *consoleOperator) SyncCustomLogoConfigMap(operatorConfig *operatorv1.Console) (error, string) {
+func (co *consoleOperator) SyncCustomLogoConfigMap(ctx context.Context, operatorConfig *operatorv1.Console) (error, string) {
 	var customLogoRef = operatorv1.ConfigMapFileReference(operatorConfig.Spec.Customization.CustomLogoFile)
 	klog.V(4).Infof("[SyncCustomLogoConfigMap] syncing customLogoFile, Name: %s, Key: %s", customLogoRef.Name, customLogoRef.Key)
 	err, reason := co.ValidateCustomLogo(&customLogoRef)
@@ -843,7 +861,10 @@ func (co *consoleOperator) SyncCustomLogoConfigMap(operatorConfig *operatorv1.Co
 		klog.V(4).Infof("[SyncCustomLogoConfigMap] failed to sync customLogoFile, %v", err)
 		return err, reason
 	}
-	return co.UpdateCustomLogoSyncSources([]string{customLogoRef.Name})
+	// the legacy API is the masthead slot: sync its reference only (the
+	// API forbids logos and customLogoFile being set at the same time)
+	legacyOnly := operatorv1.ConsoleCustomization{CustomLogoFile: operatorConfig.Spec.Customization.CustomLogoFile}
+	return co.UpdateCustomLogoSyncSources(ctx, &legacyOnly)
 }
 
 func (co *consoleOperator) ValidateOAuthServingCertConfigMap(ctx context.Context) (oauthServingCert *corev1.ConfigMap, reason string, err error) {
@@ -860,56 +881,86 @@ func (co *consoleOperator) ValidateOAuthServingCertConfigMap(ctx context.Context
 	return oauthServingCertConfigMap, "", nil
 }
 
-// on each pass of the operator sync loop, we need to check the
-// operator config for custom logos.  If this has been set, then
-// we notify the resourceSyncer that it needs to start watching the associated
-// configmaps in its own sync loop.  Note that the resourceSyncer's actual
-// sync loop will run later.  Our operator is waiting to receive
-// the copied configmaps into the console namespace for a future
-// sync loop to mount into the console deployment.
-func (co *consoleOperator) UpdateCustomLogoSyncSources(configMapNames []string) (error, string) {
-	klog.V(4).Info("[UpdateCustomLogoSyncSources] syncing custom logo configmap resources")
-	klog.V(4).Infof("%#v", configMapNames)
+// UpdateCustomLogoSyncSources copies the custom-logo ConfigMaps the
+// customization references from the guest's openshift-config namespace
+// into the operand namespace and removes the copies of references that
+// went away. Copies are plain applies: created when absent, updated when
+// the content differs, deleted when the reference goes away. In cluster
+// mode the copy keeps the guest-chosen source name (upstream behavior);
+// in placement mode it lands under the fixed per-slot name (see
+// placement.LogoCopyDestinations), so a guest-chosen name is never an
+// object name in the shared operand (HCP) namespace. The tracked list
+// from the previous sync — the destination names — drives the removals.
+func (co *consoleOperator) UpdateCustomLogoSyncSources(ctx context.Context, customization *operatorv1.ConsoleCustomization) (error, string) {
+	klog.V(4).Infof("[UpdateCustomLogoSyncSources] syncing custom logo configmap resources: %+v", customization)
 
-	errors := []string{}
-	if len(co.trackables.customLogoConfigMaps) > 0 {
-		klog.V(4).Info("[UpdateCustomLogoSyncSources] unsyncing custom logo configmap resources from previous sync loop...")
-		for _, configMapName := range co.trackables.customLogoConfigMaps {
-			err := co.UpdateCustomLogoSyncSource(configMapName, true)
-			if err != nil {
-				errors = append(errors, err.Error())
-			}
-		}
+	destinations := placement.LogoCopyDestinations(customization, co.placement)
+	current := sets.New[string]()
+	for _, destination := range destinations {
+		current.Insert(destination)
+	}
 
-		if len(errors) > 0 {
-			msg := fmt.Sprintf("error syncing custom logo configmap resources:\n%v", errors)
-			klog.V(4).Infof("[UpdateCustomLogoSyncSources] %s", msg)
-			return fmt.Errorf("%s", msg), "FailedResourceSync"
+	// copies, in a deterministic order
+	for _, source := range slices.Sorted(maps.Keys(destinations)) {
+		if err := co.syncCustomLogoConfigMap(ctx, source, destinations[source]); err != nil {
+			return fmt.Errorf("error syncing custom logo configmap %q: %w", source, err), "FailedCustomLogoSync"
 		}
 	}
 
-	if len(configMapNames) > 0 {
-		// If the new list of synced configmaps is different than the last sync, we need to update the
-		// resource syncer with the new list, and re
-		klog.V(4).Infof("[UpdateCustomLogoSyncSources] syncing new custom logo configmap resources...")
-		for _, configMapName := range configMapNames {
-			err := co.UpdateCustomLogoSyncSource(configMapName, false)
-			if err != nil {
-				errors = append(errors, err.Error())
-			}
+	// references that went away: remove their copies
+	for _, destination := range co.trackables.customLogoConfigMaps {
+		if current.Has(destination) {
+			continue
 		}
-
-		if len(errors) > 0 {
-			msg := fmt.Sprintf("error syncing custom logo configmap resources:\n%v", errors)
-			klog.V(4).Infof("[UpdateCustomLogoSyncSources] %s", msg)
-			return fmt.Errorf("%s", msg), "FailedResourceSync"
+		if err := co.configMapClient.ConfigMaps(api.OperandNamespace()).Delete(ctx, destination, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("error removing the custom logo configmap copy %q: %w", destination, err), "FailedCustomLogoSync"
 		}
 	}
 
-	co.trackables.customLogoConfigMaps = configMapNames
-
-	klog.V(4).Info("[UpdateCustomLogoSyncSources] done")
+	tracked := current.UnsortedList()
+	slices.Sort(tracked)
+	co.trackables.customLogoConfigMaps = tracked
 	return nil, ""
+}
+
+// syncCustomLogoConfigMap copies one guest logo ConfigMap into the
+// operand namespace under the given destination name: the guest-chosen
+// source name in cluster mode (upstream behavior), the fixed slot name in
+// placement mode. A plain apply: created when absent, updated when the
+// content differs.
+func (co *consoleOperator) syncCustomLogoConfigMap(ctx context.Context, sourceName, destinationName string) error {
+	source, err := co.configNSConfigMapLister.ConfigMaps(api.OpenShiftConfigNamespace).Get(sourceName)
+	if err != nil {
+		return fmt.Errorf("failed to get the logo configMap %q: %w", sourceName, err)
+	}
+	required := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: destinationName, Namespace: api.OperandNamespace()},
+		Data:       source.Data,
+		BinaryData: source.BinaryData,
+	}
+	existing, err := co.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(destinationName)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err != nil {
+		existing = nil
+	}
+	if existing != nil && logoDataEquals(existing, required) {
+		return nil
+	}
+	if existing == nil {
+		_, err = co.configMapClient.ConfigMaps(api.OperandNamespace()).Create(ctx, required, metav1.CreateOptions{})
+		return err
+	}
+	required.ResourceVersion = existing.ResourceVersion
+	_, err = co.configMapClient.ConfigMaps(api.OperandNamespace()).Update(ctx, required, metav1.UpdateOptions{})
+	return err
+}
+
+// logoDataEquals compares the logo payload a copy carries (the whole
+// guest ConfigMap content).
+func logoDataEquals(a, b *corev1.ConfigMap) bool {
+	return equality.Semantic.DeepEqual(a.Data, b.Data) && equality.Semantic.DeepEqual(a.BinaryData, b.BinaryData)
 }
 
 func (co *consoleOperator) ValidateCustomLogo(logoFileRef *operatorv1.ConfigMapFileReference) (err error, reason string) {
@@ -948,24 +999,162 @@ func (co *consoleOperator) ValidateCustomLogo(logoFileRef *operatorv1.ConfigMapF
 	return nil, ""
 }
 
-func (co *consoleOperator) UpdateCustomLogoSyncSource(targetName string, unsync bool) error {
-	source := resourcesynccontroller.ResourceLocation{}
-	if !unsync {
-		source.Name = targetName
-		source.Namespace = api.OpenShiftConfigNamespace
+// SyncCustomCert performs the guest custom-hostname certificate carries
+// in placement mode: each source is copied into a STAGED operand secret
+// (never mounted) and, when the material is admissible, into the
+// EFFECTIVE (mounted) secret. Two independent carries, one per endpoint
+// (a single certificate covering both custom hostnames is the
+// HTTP/2-coalescing failure mode, so each endpoint carries its own):
+//
+//   - console: the secret the guest references through Console
+//     spec.route.secret — the cluster-mode custom-certificate convention,
+//     in the guest's openshift-config namespace; a cleared reference
+//     clears the carry.
+//   - downloads: the FIXED-NAME secret the guest creates in its
+//     openshift-config namespace, the standard OpenShift config namespace
+//     (placement.DownloadsCustomCertSourceName; cluster mode has no
+//     downloads secret field on the Console CR — its standard mechanism,
+//     Ingress componentRoutes, also reads the certificate from
+//     openshift-config under a guest-chosen name, so there is no
+//     mandatory standard name to adopt). A source the guest has not
+//     created yet is an idempotent no-op.
+//
+// Every write goes through utilsub.EnsureMarkedSecret: the staged and
+// effective secrets are applied (created or updated) and always carry
+// the managed-copy mark (placement.ManagedCopyAnnotation — the
+// cross-repo contract CPO's opt-out cleanup checks). The staged mirror
+// is written whatever the material (it is never mounted); the effective
+// secret is written only when the material
+// passes the carry gate (placement.CarryRejectionReason: a mismatched
+// key pair, or a certificate covering both RESOLVED hostnames — see
+// placement.ResolvedHostnames), and a rejected certificate is withdrawn
+// from the effective name, so the untrusted guest path can never mount
+// material that would kill TLS or activate a coalescing overlap. A
+// missing or removed source clears staged and effective copies (only
+// when marked).
+//
+// Both carries are operator-performed guest→HCP — the same channel as
+// the OAuth client secret carry: no platform layer holds or handles the
+// certificates — and the fixed target names keep guest-chosen names away
+// from operand objects. Fail-soft: a missing source secret only means no
+// custom certificate; the platform secret keeps serving and the clamp
+// machinery withholds the custom hostname. Outside placement mode this
+// is a no-op.
+//
+// The third return value lists the carry rejections as clamp reasons
+// (surfaced on the ConfigClamped condition).
+func (co *consoleOperator) SyncCustomCert(ctx context.Context) (error, string, []string) {
+	if !placement.Enabled(co.placement) {
+		return nil, "", nil
 	}
 
-	target := resourcesynccontroller.ResourceLocation{
-		Namespace: api.OperandNamespace(),
-		Name:      targetName,
+	// the RESOLVED hostnames (guest override after the cert-independent
+	// clamps, platform value otherwise — see placement.ResolvedHostnames):
+	// the pair the carry gate validates against. Cert-independent, so a
+	// rejection cannot oscillate with the per-endpoint retraction; final,
+	// so a clamp that changes the served host is accounted for.
+	rawCR, err := co.consoleOperatorLister.Get(api.ConfigResourceName)
+	if err != nil {
+		return err, "FailedGetOperatorConfig", nil
+	}
+	desiredCR, _ := placement.ClampConsole(rawCR, co.placement)
+	consoleHost, downloadsHost := placement.ResolvedHostnames(desiredCR, co.customCertState(), co.placement)
+
+	// console: source follows the guest's spec.route.secret reference
+	consoleSource := ""
+	if ref := placement.CustomCertReference(desiredCR); ref.Name != "" {
+		consoleSource = ref.Name
 	}
 
-	if unsync {
-		klog.V(4).Infof("[UpdateCustomLogoSyncSource] unsyncing %s", targetName)
-	} else {
-		klog.V(4).Infof("[UpdateCustomLogoSyncSource] syncing %s", targetName)
+	var rejections []string
+	for _, carry := range []struct {
+		source, staged, effective, endpoint string
+	}{
+		{consoleSource, placement.CustomCertStagedSecretName, placement.CustomCertSecretName, "console"},
+		{placement.DownloadsCustomCertSourceName, placement.DownloadsCustomCertStagedSecretName, placement.DownloadsCustomCertSecretName, "downloads"},
+	} {
+		reason, err := co.syncCarriedCert(ctx, carry.source, carry.staged, carry.effective, carry.endpoint, consoleHost, downloadsHost)
+		if err != nil {
+			return err, "FailedCustomCertCarry", nil
+		}
+		if reason != "" {
+			rejections = append(rejections, reason)
+		}
 	}
-	return co.resourceSyncer.SyncConfigMap(target, source)
+	return nil, "", rejections
+}
+
+// syncCarriedCert carries one endpoint's guest certificate: the source
+// secret (in the guest's openshift-config namespace, absent when the
+// reference is cleared or the source deleted) is mirrored into the staged
+// operand name, validated, and — when admissible — written into the
+// effective (mounted) name (both marked applies). The returned reason is
+// a clamp reason, not an error: a rejected carry is the guest's
+// configuration being declined, not a failed sync.
+func (co *consoleOperator) syncCarriedCert(ctx context.Context, sourceName, stagedName, effectiveName, endpoint, consoleHost, downloadsHost string) (string, error) {
+	operandGet := func(name string) *corev1.Secret {
+		secret, err := co.secretsLister.Secrets(api.OperandNamespace()).Get(name)
+		if err != nil {
+			return nil // absent or unreadable: treated as absent (fail-soft)
+		}
+		return secret
+	}
+
+	// no source: the carry clears — staged and effective copies are
+	// removed, only when marked
+	if sourceName == "" {
+		if err := utilsub.DeleteMarkedSecret(ctx, co.secretsClient, operandGet(stagedName)); err != nil {
+			return "", err
+		}
+		return "", utilsub.DeleteMarkedSecret(ctx, co.secretsClient, operandGet(effectiveName))
+	}
+	source, err := co.configNSSecretLister.Secrets(placement.CustomCertSourceNamespace).Get(sourceName)
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return "", err
+		}
+		source = nil
+	}
+	if source == nil {
+		// the reference names a secret that does not exist (yet): the
+		// carry clears, as above
+		if err := utilsub.DeleteMarkedSecret(ctx, co.secretsClient, operandGet(stagedName)); err != nil {
+			return "", err
+		}
+		return "", utilsub.DeleteMarkedSecret(ctx, co.secretsClient, operandGet(effectiveName))
+	}
+
+	// the staged mirror: never mounted, written whatever the material so
+	// the carry state is observable; marked like every operator write
+	stagedRequired := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: stagedName, Namespace: api.OperandNamespace()},
+		Type:       source.Type,
+		Data:       source.Data,
+	}
+	if err := utilsub.EnsureMarkedSecret(ctx, co.secretsClient, operandGet(stagedName), stagedRequired); err != nil {
+		return "", err
+	}
+
+	// the carry gate: a mismatched key pair or a certificate covering
+	// both resolved hostnames never becomes the effective (mounted)
+	// secret; a previously admissible effective copy is withdrawn
+	if reason := placement.CarryRejectionReason(source, consoleHost, downloadsHost); reason != "" {
+		if err := utilsub.DeleteMarkedSecret(ctx, co.secretsClient, operandGet(effectiveName)); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("guest %s certificate rejected at carry: %s", endpoint, reason), nil
+	}
+
+	// the effective (mounted) secret: the validated key pair, verbatim
+	effectiveRequired := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: effectiveName, Namespace: api.OperandNamespace()},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{"tls.crt": source.Data["tls.crt"], "tls.key": source.Data["tls.key"]},
+	}
+	if err := utilsub.EnsureMarkedSecret(ctx, co.secretsClient, operandGet(effectiveName), effectiveRequired); err != nil {
+		return "", err
+	}
+	return "", nil
 }
 
 func (co *consoleOperator) GetAvailablePlugins(enabledPluginsNames []string) []*v1.ConsolePlugin {
@@ -1147,8 +1336,10 @@ func (co *consoleOperator) getPlacementScheduling() (*placement.Scheduling, erro
 // the start of this sync from the raw Console and Ingress CRs as a
 // ConfigClamped condition on the guest Console CR, and emits an event on
 // transitions only (the resync runs every minute, so unconditional events
-// would spam). Events go to the management cluster via the operator's
-// recorder; the condition is the only signal guest admins see.
+// would spam). The event is about the guest Console CR, so it goes through
+// the config recorder and lands in the guest's
+// openshift-console-operator namespace where the guest admin looks;
+// the condition is the durable signal on the CR itself.
 //
 // With placement mode off the condition is not written unless a previous
 // placement-mode run left it True — a stale clamp must clear, but a
@@ -1172,7 +1363,7 @@ func (co *consoleOperator) addPlacementClampCondition(statusHandler status.Statu
 	condition := clampCondition(reasons)
 	if !slices.Equal(reasons, co.lastClampReasons) {
 		if len(reasons) > 0 {
-			controllerContext.Recorder().Eventf("PlacementConfigClamped", "control-plane placement mode clamped guest cluster configuration: %s", strings.Join(reasons, "; "))
+			co.configRecorder.Eventf("PlacementConfigClamped", "control-plane placement mode clamped guest cluster configuration: %s", strings.Join(reasons, "; "))
 		}
 		co.lastClampReasons = reasons
 	}

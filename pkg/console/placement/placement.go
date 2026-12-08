@@ -30,6 +30,8 @@ func ConsoleHost(u *url.URL, opts *Options) string {
 	return u.Hostname()
 }
 
+// urlHost returns the host part of an absolute https URL, or "" when the
+// URL is not usable.
 func urlHost(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
@@ -199,7 +201,7 @@ func Validate(opts *Options, configKubeconfigSet, dualMode bool) error {
 		return fmt.Errorf("--placement=control-plane requires --config-kubeconfig pointing at the guest cluster API")
 	}
 	if !dualMode {
-		return fmt.Errorf("--placement=control-plane requires dual-API mode (--config-kubeconfig must resolve to a different API than the in-cluster configuration)")
+		return fmt.Errorf("--placement=control-plane requires dual-API mode (--config-kubeconfig must be set to a kubeconfig loaded separately from the in-cluster configuration: the mode is selected by which kubeconfig flags are set, not by comparing API endpoints)")
 	}
 	if opts.ServingCertSecretName == "" {
 		return fmt.Errorf("--placement=control-plane requires --serving-cert-secret (a kubernetes.io/tls secret with tls.crt/tls.key in the operand namespace)")

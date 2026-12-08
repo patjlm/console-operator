@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
-	corev1 "k8s.io/client-go/informers/core/v1"
+	corev1informers "k8s.io/client-go/informers/core/v1"
 	appsclientv1 "k8s.io/client-go/kubernetes/typed/apps/v1"
 	coreclientv1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	appsv1listers "k8s.io/client-go/listers/apps/v1"
@@ -44,7 +44,6 @@ import (
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/resource/resourceapply"
-	"github.com/openshift/library-go/pkg/operator/resourcesynccontroller"
 	"github.com/openshift/library-go/pkg/operator/status"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
 	appsinformersv1 "k8s.io/client-go/informers/apps/v1"
@@ -53,6 +52,7 @@ import (
 
 	"github.com/openshift/console-operator/pkg/console/subresource/configmap"
 	"github.com/openshift/console-operator/pkg/console/subresource/deployment"
+	infrastructuresub "github.com/openshift/console-operator/pkg/console/subresource/infrastructure"
 	"github.com/openshift/console-operator/pkg/console/subresource/secret"
 	telemetry "github.com/openshift/console-operator/pkg/console/telemetry"
 )
@@ -91,8 +91,6 @@ type consoleOperator struct {
 	// lister
 	consolePluginLister listerv1.ConsolePluginLister
 
-	resourceSyncer resourcesynccontroller.ResourceSyncer
-
 	trackables trackables
 
 	monitoringDeploymentLister appsv1listers.DeploymentLister
@@ -102,6 +100,9 @@ type consoleOperator struct {
 
 	// placement mode (nil or Mode==cluster keeps the default behavior)
 	placement *placement.Options
+	// configRecorder carries events about config-side objects (see the
+	// constructor)
+	configRecorder events.Recorder
 	// lastClampReasons suppresses repeat ConfigClamped events; the resync
 	// runs every minute
 	lastClampReasons []string
@@ -111,8 +112,12 @@ type trackables struct {
 	// used to keep track of OLM capability
 	isOLMDisabled bool
 	// track organization ID and mail
-	organizationID       string
-	accountMail          string
+	organizationID string
+	accountMail    string
+	// customLogoConfigMaps tracks the operand-namespace names of the
+	// custom-logo copies from the previous sync (the guest source names in
+	// cluster mode, the fixed slot names in placement mode) so a cleared
+	// reference removes its copy
 	customLogoConfigMaps []string
 }
 
@@ -129,11 +134,14 @@ func NewConsoleOperator(
 	operatorConfigInformer operatorinformerv1.ConsoleInformer,
 	// core resources
 	corev1Client coreclientv1.CoreV1Interface,
-	coreV1 corev1.Interface,
+	// operand informers (name-scoped composites in dual mode)
+	operandSecretsInformer corev1informers.SecretInformer,
+	operandConfigMapsInformer corev1informers.ConfigMapInformer,
+	operandServicesInformer corev1informers.ServiceInformer,
 	// config-side core resources: public-console-config writes and Nodes,
 	// which describe the config cluster's fleet
 	configSideCoreClient coreclientv1.CoreV1Interface,
-	configSideNodeInformer corev1.NodeInformer,
+	configSideNodeInformer corev1informers.NodeInformer,
 	// deployments
 	deploymentClient appsclientv1.DeploymentsGetter,
 	deploymentInformer appsinformersv1.DeploymentInformer,
@@ -146,23 +154,28 @@ func NewConsoleOperator(
 	// plugins
 	consolePluginInformer consoleinformersv1.ConsolePluginInformer,
 	// openshift config
-	operatorNSConfigMapInformer corev1.ConfigMapInformer,
-	configNSConfigMapInformer corev1.ConfigMapInformer,
-	configSecretsInformer corev1.SecretInformer,
+	operatorNSConfigMapInformer corev1informers.ConfigMapInformer,
+	configNSConfigMapInformer corev1informers.ConfigMapInformer,
+	configSecretsInformer corev1informers.SecretInformer,
 	// openshift config managed
-	managedCoreV1 corev1.Interface,
+	managedCoreV1 corev1informers.Interface,
 	// event handling
 	versionGetter status.VersionGetter,
+	// recorder records events about deployment-side objects (operands,
+	// secrets, config maps) with the deployment identity
 	recorder events.Recorder,
-	resourceSyncer resourcesynccontroller.ResourceSyncer,
+	// configRecorder records events about config-side objects (the guest
+	// Console CR clamps, the public console-config) with the config
+	// identity; the same instance in single mode
+	configRecorder events.Recorder,
 	// placement mode (nil leaves the default behavior unchanged)
 	placementOpts *placement.Options,
 ) factory.Controller {
 
-	secretsInformer := coreV1.Secrets()
-	targetNSConfigMapInformer := coreV1.ConfigMaps()
+	secretsInformer := operandSecretsInformer
+	targetNSConfigMapInformer := operandConfigMapsInformer
 	managedNSConfigMapInformer := managedCoreV1.ConfigMaps()
-	serviceInformer := coreV1.Services()
+	serviceInformer := operandServicesInformer
 	nodeInformer := configSideNodeInformer
 	configV1Informers := configInformer.Config().V1()
 	configNameFilter := util.IncludeNamesFilter(api.ConfigResourceName)
@@ -204,9 +217,12 @@ func NewConsoleOperator(
 		routeClient:       routeClient,
 		routeLister:       routeInformer.Lister(),
 		versionGetter:     versionGetter,
+		// events: deployment-side applies use the deployment recorder,
+		// config-side ones (public console-config, Console CR clamps) the
+		// config recorder — see sync_v400
+		configRecorder: configRecorder,
 		// plugins
 		consolePluginLister: consolePluginInformer.Lister(),
-		resourceSyncer:      resourceSyncer,
 
 		monitoringDeploymentLister: monitoringDeploymentInformer.Lister(),
 
@@ -260,6 +276,11 @@ func NewConsoleOperator(
 		consolePluginInformer.Informer(),
 	).WithInformers(
 		targetNSConfigMapInformer.Informer(),
+		// openshift-config ConfigMaps and Secrets: the sources of the
+		// custom-logo and custom-certificate carries (guest-chosen names,
+		// so no name filter); a source change must re-run the guarded copy
+		configNSConfigMapInformer.Informer(),
+		configSecretsInformer.Informer(),
 	).WithFilteredEventsInformers(
 		util.IncludeNamesFilter(api.OpenShiftConsoleConfigMapName, api.OpenShiftConsolePublicConfigMapName),
 		managedNSConfigMapInformer.Informer(),
@@ -282,12 +303,48 @@ func NewConsoleOperator(
 // servingCertSecretNames returns the secret names whose changes must
 // trigger a sync: the operand OAuth client secret and, depending on the
 // mode, the service-CA-signed console-serving-cert or the placement-mode
-// provided serving-cert secret.
+// provided serving-cert secret. In placement mode the carried guest
+// custom-certificate secret is watched too: its arrival (or a SAN-changing
+// renewal) flips the effective serving certificate and must re-emit the
+// deployment.
 func (c *consoleOperator) servingCertSecretNames() []string {
 	if placement.Enabled(c.placement) {
-		return []string{deployment.ConsoleOauthConfigName, c.placement.ServingCertSecretName}
+		return []string{
+			deployment.ConsoleOauthConfigName,
+			c.placement.ServingCertSecretName,
+			// the guest custom-certificate carries: a landing or renewed
+			// certificate flips the effective certificate (and the
+			// custom-hostname retraction) and must re-emit the deployment
+			placement.CustomCertSecretName,
+			placement.DownloadsCustomCertSecretName,
+			// the staged (pre-validation) carry mirrors: the validated
+			// effective write must follow a landing or renewed staged
+			// copy promptly (a rejected certificate must be withdrawn
+			// from the effective name just as promptly)
+			placement.CustomCertStagedSecretName,
+			placement.DownloadsCustomCertStagedSecretName,
+		}
 	}
 	return []string{deployment.ConsoleOauthConfigName, api.ConsoleServingCertName}
+}
+
+// customCertState reads the carried-certificate state from the operand
+// namespace, fail-soft: a missing or unreadable secret (the guest has not
+// created the source yet, or the carry has not landed) yields nil and the
+// platform certificate stays in effect for that endpoint. The platform
+// domain (the Infrastructure apiServerURL — see placement.PlatformDomain)
+// rides along for the domain rule; a missing Infrastructure CR skips it.
+// The platform certificates are not read: they mount by name and nothing
+// evaluates their material.
+func (c *consoleOperator) customCertState() placement.CustomCertState {
+	get := placement.FailSoftSecretGetter(c.secretsLister.Secrets(api.OperandNamespace()))
+	state := placement.ReadCustomCertState(get)
+	if c.infrastructureLister != nil {
+		if infra, err := c.infrastructureLister.Get(api.ConfigResourceName); err == nil {
+			state.PlatformDomain = placement.PlatformDomain(infrastructuresub.GetAPIServerURL(infra))
+		}
+	}
+	return state
 }
 
 // startPollAndRestartIfResourceEnabled is a helper function to watch for the re-creation of a resource that is initiated
@@ -338,6 +395,7 @@ type configSet struct {
 	Proxy          *configv1.Proxy
 	OAuth          *configv1.OAuth
 	Ingress        *configv1.Ingress
+	Authn          *configv1.Authentication
 	// ClampReasons are the placement-mode clamp reasons computed fresh from
 	// the raw Console and Ingress CRs at the start of this sync (empty in
 	// cluster mode), surfaced as the ConfigClamped condition.
@@ -357,6 +415,15 @@ func (c *consoleOperator) Sync(ctx context.Context, controllerContext factory.Sy
 		return err
 	}
 	operatorConfig, consoleClampReasons := placement.ClampConsole(operatorConfig, c.placement)
+	// the custom-hostname certificate clamps: a custom hostname without its
+	// covering guest certificate is withheld (the endpoint stays on the
+	// platform hostname and certificate) — the same retraction every
+	// controller observes through the sanitizing informer wrapper; computed
+	// here so the ConfigClamped condition and events carry the reasons.
+	// Overlap of the effective pair is NOT handled here: sync_v400 surfaces
+	// it as a Degraded condition (detection only, no action).
+	operatorConfig, customCertReasons := placement.ClampCustomCertHostnames(operatorConfig, c.customCertState(), c.placement)
+	consoleClampReasons = append(consoleClampReasons, customCertReasons...)
 
 	startTime := time.Now()
 	klog.V(4).Infof("started syncing operator %q (%v)", operatorConfig.Name, startTime)
@@ -390,6 +457,12 @@ func (c *consoleOperator) Sync(ctx context.Context, controllerContext factory.Sy
 		return err
 	}
 
+	authnConfig, err := c.authnConfigLister.Get(api.ConfigResourceName)
+	if err != nil {
+		klog.Errorf("authentication config error: %v", err)
+		return err
+	}
+
 	ingressConfig, err := c.ingressConfigLister.Get(api.ConfigResourceName)
 	if err != nil {
 		klog.Errorf("ingress config error: %v", err)
@@ -399,6 +472,10 @@ func (c *consoleOperator) Sync(ctx context.Context, controllerContext factory.Sy
 	// placement mode: componentRoutes stripped (custom domains are
 	// guest-side configuration; exposure is platform-owned)
 	clampedIngress, ingressClampReasons := placement.ClampIngress(ingressConfig, c.placement)
+
+	clampReasons := append(consoleClampReasons, ingressClampReasons...)
+	// (the custom-hostname certificate clamp reasons were computed above,
+	// together with the retraction they describe)
 
 	configs := configSet{
 		Console:        consoleConfig.DeepCopy(),
@@ -411,7 +488,8 @@ func (c *consoleOperator) Sync(ctx context.Context, controllerContext factory.Sy
 		// and every other member of the set is a copy — a consumer
 		// mutating the set must never touch the shared cache
 		Ingress:      clampedIngress.DeepCopy(),
-		ClampReasons: append(consoleClampReasons, ingressClampReasons...),
+		Authn:        authnConfig.DeepCopy(),
+		ClampReasons: clampReasons,
 	}
 
 	if err := c.handleSync(ctx, controllerContext, configs); err != nil {
@@ -433,7 +511,9 @@ func (c *consoleOperator) handleSync(ctx context.Context, controllerContext fact
 		return nil
 	case operatorsv1.Removed:
 		klog.V(4).Infoln("console has been removed.")
-		return c.removeConsole(ctx, updatedStatus, controllerContext.Recorder())
+		// the removed-state cleanup rewrites the guest's public
+		// console-config: config-anchored
+		return c.removeConsole(ctx, updatedStatus, c.configRecorder)
 	default:
 		return fmt.Errorf("console is in an unknown state: %v", updatedStatus.Spec.ManagementState)
 	}

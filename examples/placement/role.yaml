@@ -1,0 +1,219 @@
+# Example RBAC for control-plane placement mode.
+#
+# Namespaced Role for the MANAGEMENT cluster: everything the operator needs
+# to apply and observe the console operand in the operand (HCP) namespace.
+# This is the examples/dual-api/role.yaml shape plus the Route writes the
+# placement route controller needs, minus the ServiceAccount rules (the
+# operand ServiceAccount controllers are skipped in placement mode: the
+# pods run on the namespace default SA, and the token-minter owns the guest
+# identity ServiceAccount). The serving-cert secrets are the ones from
+# --serving-cert-secret and --downloads-serving-cert-secret (default
+# console-downloads-serving-cert): replace console-serving-cert and
+# console-downloads-serving-cert in the resourceNames below with those
+# names.
+#
+# The operator's deployment-side informers in dual mode are standard
+# namespace-scoped informers for every non-secret kind; only the SECRET
+# informers are name-scoped (one informer per fixed name; see
+# pkg/console/starter/namescoped.go), and this Role follows that shape:
+#
+#   - Secret get/list/watch are name-scoped through resourceNames: the
+#     Secret informers' field-selected (metadata.name=...) list/watch
+#     requests authorize against those rules when the cluster runs the
+#     AuthorizeWithSelectors feature (beta in kubernetes 1.34; validated
+#     there). On a cluster without it, grant Secret list/watch unscoped
+#     instead.
+#   - create cannot be name-restricted (the object name is not in the
+#     request URL), so it stays unscoped; update/patch/delete for the
+#     operator-managed kinds are name-scoped where the object set is fixed.
+#   - Every other kind's list/watch is namespace-wide, and ConfigMaps and
+#     events stay wide in all verbs: the operand ConfigMap informer is
+#     namespace-wide, the guest-config copies (custom logos, the OIDC
+#     provider CA) land under FIXED names in placement mode
+#     (console-custom-logo-*, console-oidc-provider-ca), and event names
+#     are generated.
+#
+#
+# Not part of the CVO payload. The config cluster needs the existing payload
+# ClusterRoles bound to the --config-kubeconfig identity (they already
+# include cluster-scoped Node list/watch for the config-side informer).
+#
+# Mirrors the cluster-network-operator's management-side role pattern. Pair
+# with rolebinding-kube-system.yaml (metrics/healthz serving) and the
+# operator-namespace Role in role-operator-namespace.yaml (leader election,
+# events, pod owner-ref resolution, migration-cleanup deletes).
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: console-operator-operand
+  namespace: <hcp-namespace>
+rules:
+# wide: the operand ConfigMap informer is namespace-wide; the guest-config
+# copies land under fixed names
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - delete
+  - patch
+# wide: generated names
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resources:
+  # the operand OAuth client secret, the session secret, and the FIXED
+  # targets of the guest custom-certificate carries: the staged
+  # (pre-validation) mirrors the resource syncer writes and the effective
+  # (mounted) secrets the operator writes after validation (deleted when
+  # the guest clears the reference or removes the source)
+  - secrets
+  resourceNames:
+  - console-oauth-config
+  - session-secret
+  - console-custom-serving-cert
+  - console-custom-serving-cert-staged
+  - downloads-custom-serving-cert
+  - downloads-custom-serving-cert-staged
+  verbs:
+  - get
+  - list
+  - watch
+  - update
+  - patch
+  - delete
+# the serving-cert secrets: read-only for the operator (the platform
+# creates and rotates them; no code path writes them), so the
+# name-scoped informers and the sync-loop reads need get/list/watch only
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  resourceNames:
+  - console-serving-cert
+  - console-downloads-serving-cert
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - services
+  resourceNames:
+  - console
+  - downloads
+  - console-redirect
+  verbs:
+  - update
+  - patch
+  - delete
+# deployments: get/list/watch is namespace-wide (the standard operand
+# informers); the placement route controller also reads ReplicaSets (the
+# host/certificate update ordering gate attributes ready pods to pod
+# templates, and ReplicaSet names are generated so they cannot be
+# name-scoped), but never creates one — the Deployment controller owns
+# them, so replicasets carries the read verbs only
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  resourceNames:
+  - console
+  - downloads
+  verbs:
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  resourceNames:
+  - console
+  - downloads
+  verbs:
+  - update
+  - patch
+  - delete
+# Route writes: the placement route controller manages ONLY the custom
+# Routes, under the names RENDERED by CPO into the console-scheduling
+# ConfigMap (customRoutes.{name,downloadsName}) — console-custom and
+# downloads-custom as rendered today. The names are whitelisted in CPO's
+# operand-route list; if the rendered names ever change, these
+# resourceNames must follow the render (create cannot be name-restricted
+# and stays unscoped; list/watch is namespace-wide through the standard
+# operand informers). The DEFAULT console/downloads Routes are CPO's:
+# the operator holds no write permission on them.
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  resourceNames:
+  - console-custom
+  - downloads-custom
+  verbs:
+  - update
+  - patch
+  - delete

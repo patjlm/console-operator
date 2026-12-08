@@ -43,6 +43,9 @@ type DownloadsDeploymentSyncController struct {
 	// placement mode (nil leaves the default behavior unchanged)
 	placement        *placement.Options
 	schedulingLister corev1listers.ConfigMapLister
+	// operand-namespace secret lister (placement mode): the carried guest
+	// custom-certificate secret, read fail-soft
+	operandSecretsLister corev1listers.SecretLister
 }
 
 func NewDownloadsDeploymentSyncController(
@@ -57,6 +60,10 @@ func NewDownloadsDeploymentSyncController(
 	// placement mode: scheduling template ConfigMap (operand namespace)
 	placementOpts *placement.Options,
 	configMapInformer coreinformersv1.ConfigMapInformer,
+	// operand-namespace secrets (placement mode: the guest custom-cert
+	// carry; watched by name so a landing or renewed certificate re-emits
+	// the deployment)
+	operandSecretsInformer coreinformersv1.SecretInformer,
 	// events
 	recorder events.Recorder,
 ) factory.Controller {
@@ -70,8 +77,9 @@ func NewDownloadsDeploymentSyncController(
 		// clients
 		deploymentClient: deploymentClient,
 
-		placement:        placementOpts,
-		schedulingLister: configMapInformer.Lister(),
+		placement:            placementOpts,
+		schedulingLister:     configMapInformer.Lister(),
+		operandSecretsLister: operandSecretsInformer.Lister(),
 	}
 
 	configNameFilter := util.IncludeNamesFilter(api.ConfigResourceName)
@@ -90,6 +98,12 @@ func NewDownloadsDeploymentSyncController(
 		factoryBuilder = factoryBuilder.WithFilteredEventsInformers(
 			util.IncludeNamesFilter(placement.SchedulingConfigMapName),
 			configMapInformer.Informer(),
+		).WithFilteredEventsInformers(
+			// the carried guest custom-certificate secret: its arrival or
+			// renewal flips the effective downloads certificate (and the
+			// custom-hostname retraction)
+			util.IncludeNamesFilter(placement.CustomCertSecretName, placement.DownloadsCustomCertSecretName),
+			operandSecretsInformer.Informer(),
 		)
 	}
 	return factoryBuilder.ResyncEvery(time.Minute).WithSync(ctrl.Sync).
@@ -139,7 +153,12 @@ func (c *DownloadsDeploymentSyncController) SyncDownloadsDeployment(ctx context.
 	if err != nil {
 		return nil, false, err
 	}
-	requiredDownloadsDeployment := deploymentsub.DefaultDownloadsDeployment(operatorConfigCopy, infrastructureConfig, c.placement, scheduling)
+	// the carried guest downloads custom-certificate secret, read
+	// fail-soft: absent (the guest has not created the source secret, or
+	// the carry has not landed) means the platform downloads certificate
+	// stays in effect
+	downloadsCertSecret, _ := c.operandSecretsLister.Secrets(api.OperandNamespace()).Get(placement.DownloadsCustomCertSecretName)
+	requiredDownloadsDeployment := deploymentsub.DefaultDownloadsDeployment(operatorConfigCopy, infrastructureConfig, c.placement, scheduling, downloadsCertSecret)
 
 	var actualDeployment *appsv1.Deployment
 	var deploymentChanged bool

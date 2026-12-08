@@ -14,6 +14,8 @@ import (
 	configv1 "github.com/openshift/api/config/v1"
 	operatorv1 "github.com/openshift/api/operator/v1"
 
+	corev1listers "k8s.io/client-go/listers/core/v1"
+
 	"github.com/openshift/console-operator/pkg/api"
 )
 
@@ -199,8 +201,10 @@ type CustomCertState struct {
 	// (DownloadsCustomCertSecretName).
 	Downloads *corev1.Secret
 	// PlatformDomain is the platform's base domain (from the
-	// Infrastructure apiServerURL — see PlatformDomain): the territory a
-	// custom hostname must stay OUTSIDE of. Empty skips the domain rule
+	// Infrastructure apiServerURL — see PlatformDomain): a custom
+	// hostname equal to it or a DIRECT child of it is platform
+	// territory (see UnderPlatformDomain); deeper subdomains are
+	// delegated territory. Empty skips the domain rule
 	// (the platform input is absent).
 	PlatformDomain string
 }
@@ -214,13 +218,31 @@ func ReadCustomCertState(get func(name string) *corev1.Secret) CustomCertState {
 	}
 }
 
+// FailSoftSecretGetter returns a fail-soft operand-secret getter over the
+// given namespace lister: a missing or unreadable secret yields nil (the
+// carry sources are guest-owned and may be absent; the callers fall back
+// to the platform certificate). One getter, shared by the informer
+// wrapper sanitizer, the main sync and the route controller.
+func FailSoftSecretGetter(lister corev1listers.SecretNamespaceLister) func(name string) *corev1.Secret {
+	return func(name string) *corev1.Secret {
+		secret, err := lister.Get(name)
+		if err != nil {
+			return nil
+		}
+		return secret
+	}
+}
+
 // ClampCustomCertHostnames applies the custom-hostname clamps to an
 // already-CampConsole-sanitized CR. Two rules, in order:
 //
 //   - the domain rule: a custom hostname (console or downloads override)
-//     under the platform's base domain (PlatformDomain, from the
-//     Infrastructure apiServerURL) is platform territory and is clamped
-//     to the platform value, whatever its certificate covers.
+//     on the platform's base domain or a DIRECT child of it
+//     (PlatformDomain, from the Infrastructure apiServerURL — platform
+//     names and wildcard certificates live at exactly one label under
+//     the domain) is platform territory and is clamped
+//     to the platform value, whatever its certificate covers. Deeper
+//     subdomains are delegated territory and stay allowed.
 //   - the per-endpoint atomic switch: a custom hostname is served ONLY
 //     when its covering guest certificate is available and valid — the
 //     hostname and the certificate switch atomically per endpoint. An
@@ -280,10 +302,12 @@ func resolveCustomHostnames(out *operatorv1.Console, certs CustomCertState, opts
 	consoleCustom := customHostnameActive(out.Spec.Ingress.ConsoleURL, opts.ConsoleURL)
 	downloadsCustom := customHostnameActive(out.Spec.Ingress.ClientDownloadsURL, opts.DownloadsURL)
 
-	// the domain rule: a custom hostname under the platform's base
-	// domain is platform territory (router ACL shadowing, platform
-	// wildcard coverage — the coalescing hazard), clamped to the platform
-	// value whatever its certificate covers
+	// the domain rule: a custom hostname on the platform's base domain
+	// or a direct child of it is platform territory (the platform router
+	// serves its SNI names and the platform wildcard certificates live at
+	// exactly one label under the domain), clamped to the platform value
+	// whatever its certificate covers; deeper subdomains are delegated
+	// territory and stay allowed
 	if consoleCustom && UnderPlatformDomain(urlHost(out.Spec.Ingress.ConsoleURL), certs.PlatformDomain) {
 		out.Spec.Ingress.ConsoleURL = opts.ConsoleURL
 		reasons = append(reasons, clampConsoleURLPlatformDomain)

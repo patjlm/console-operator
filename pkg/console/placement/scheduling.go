@@ -3,6 +3,7 @@ package placement
 import (
 	"fmt"
 
+	routev1 "github.com/openshift/api/route/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 
@@ -112,6 +113,55 @@ type Scheduling struct {
 	// (created by the minter if absent), giving the bridge's own backend
 	// calls a real identity instead of system:anonymous.
 	TokenMinterSidecar *TokenMinterSidecar `json:"tokenMinterSidecar,omitempty"`
+
+	// CustomRoutes is the CPO-rendered contract for the operator-managed
+	// custom Routes: the COMPLETE set of hypershift-specific settings those
+	// Routes need — CPO's knowledge, not the operator's, down to the NAMES
+	// (whitelisted in CPO's operand-route list; the config is the single
+	// source). The placement route controller builds the custom Routes FROM
+	// these settings (names, TLS termination, labels — verbatim) and fails
+	// closed while a custom hostname is active but the section is absent
+	// (see EffectiveCustomRoutes).
+	CustomRoutes *CustomRoutes `json:"customRoutes,omitempty"`
+}
+
+// CustomRoutes carries the CPO-rendered contract for the operator-managed
+// custom Routes — everything the operator needs to create them correctly,
+// and nothing else. The operator carries no hypershift route conventions
+// of its own beyond these fields: the names, the TLS termination policy
+// and the labels are rendered by CPO into the console-scheduling ConfigMap
+// per hosted cluster (and per mode: public vs private-only HCPs render
+// different label sets).
+//
+// The contract is cross-repo: the hypershift side renders the same field
+// names (control-plane-operator, HostedControlPlane console
+// reconciliation). Field changes need both sides.
+type CustomRoutes struct {
+	// Name is the name the console custom Route is created under. The
+	// names are whitelisted in CPO's operand-route list; the config is
+	// the single source — the operator has no hardcoded fallback.
+	// Required when the section is present.
+	Name string `json:"name,omitempty"`
+	// DownloadsName is the name the downloads custom Route is created
+	// under (see Name). Required when the section is present.
+	DownloadsName string `json:"downloadsName,omitempty"`
+	// TLSTermination is the TLS termination policy both custom Routes
+	// carry (route.openshift.io/v1 termination: currently only
+	// "passthrough" is supported — TLS terminates at the operand, the
+	// bridge or the downloads oauth-proxy sidecar, from the carried
+	// certificate). Required when the section is present: an empty value
+	// is a template error, not a default the operator invents.
+	TLSTermination string `json:"tlsTermination,omitempty"`
+	// Labels are applied VERBATIM to both custom Routes at creation —
+	// the complete hypershift label set: the router-ADMISSION labels
+	// (which router accepts the Route; per-mode, CPO-computed) and the
+	// external-dns exclusion (route-visibility). CPO does not label the
+	// operator's custom Routes at all: a Route built from this contract
+	// is created already-admittable, with no unlabeled window. A missing
+	// or empty map means no labels (not an error); a changed render is
+	// re-applied by the reconcile the scheduling watch already triggers
+	// (mode transitions flow through the re-render).
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 // KonnectivitySidecar parameterizes the konnectivity socks5 proxy sidecar.
@@ -286,4 +336,32 @@ func (s *Scheduling) TokenMinter() *TokenMinterSidecar {
 		t.KubeconfigSecret = defaultKonnectivityKubeconfigSecret
 	}
 	return &t
+}
+
+// EffectiveCustomRoutes returns the custom-Route contract with its
+// values validated: nil (no error) when the scheduling template does not
+// carry the customRoutes section — the placement route controller fails
+// closed in that state while a custom hostname is active (it does not
+// know how the custom Routes must be shaped for, or named on, the HCP
+// router) — and an error for a section with a missing required field
+// (name, downloadsName, tlsTermination — the config is the single
+// source, the operator invents no defaults) or an unsupported TLS
+// termination.
+func (s *Scheduling) EffectiveCustomRoutes() (*CustomRoutes, error) {
+	if s == nil || s.CustomRoutes == nil {
+		return nil, nil
+	}
+	for field, value := range map[string]string{
+		"name":           s.CustomRoutes.Name,
+		"downloadsName":  s.CustomRoutes.DownloadsName,
+		"tlsTermination": s.CustomRoutes.TLSTermination,
+	} {
+		if value == "" {
+			return nil, fmt.Errorf("customRoutes.%s is required when the customRoutes section is set", field)
+		}
+	}
+	if routev1.TLSTerminationType(s.CustomRoutes.TLSTermination) != routev1.TLSTerminationPassthrough {
+		return nil, fmt.Errorf("customRoutes.tlsTermination %q is not supported (supported: %q): TLS terminates at the operand from the carried certificate", s.CustomRoutes.TLSTermination, routev1.TLSTerminationPassthrough)
+	}
+	return s.CustomRoutes, nil
 }

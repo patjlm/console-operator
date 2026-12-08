@@ -403,7 +403,7 @@ func restrictedSecurityContext() *corev1.SecurityContext {
 // sizing for the cli-artifacts download-server, and the TLS-terminating
 // oauth-proxy sidecar (the platform router is TLS-passthrough only and
 // cannot do the upstream edge termination).
-func withDownloadsPlacement(deployment *appsv1.Deployment, opts *placement.Options, scheduling *placement.Scheduling) {
+func withDownloadsPlacement(deployment *appsv1.Deployment, opts *placement.Options, scheduling *placement.Scheduling, downloadsServingCertSecretName string) {
 	withPlacementScheduling(deployment, scheduling)
 
 	container := &deployment.Spec.Template.Spec.Containers[0]
@@ -425,9 +425,14 @@ func withDownloadsPlacement(deployment *appsv1.Deployment, opts *placement.Optio
 		// same-IP connections — a certificate whose SANs validate both
 		// origins lets a downloads request ride the console connection
 		// and land on the bridge's auth flow (missing_state). Each
-		// certificate covers exactly its own hostname.
+		// certificate covers exactly its own hostname — the effective
+		// name here is the carried guest certificate when a custom
+		// downloads hostname is active and that certificate covers it
+		// (one guest certificate covering both custom hostnames is the
+		// documented requirement — a guest choice, not a platform
+		// merge); otherwise the platform downloads secret.
 		deployment.Spec.Template.Spec.Containers = append(deployment.Spec.Template.Spec.Containers,
-			downloadsTLSProxySidecar(oauthProxyImage, placement.EffectiveDownloadsServingCertSecretName(opts)))
+			downloadsTLSProxySidecar(oauthProxyImage, downloadsServingCertSecretName))
 		// The oauth-proxy sidecar unconditionally builds a Kubernetes
 		// client at startup (its OpenShift provider resolves the review URL
 		// and watches the OAuth serving cert), and the in-cluster service
@@ -444,7 +449,7 @@ func withDownloadsPlacement(deployment *appsv1.Deployment, opts *placement.Optio
 				Name: downloadsServingCertVolume,
 				VolumeSource: corev1.VolumeSource{
 					Secret: &corev1.SecretVolumeSource{
-						SecretName:  placement.EffectiveDownloadsServingCertSecretName(opts),
+						SecretName:  downloadsServingCertSecretName,
 						DefaultMode: &defaultMode,
 					},
 				},

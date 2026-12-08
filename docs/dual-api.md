@@ -119,6 +119,19 @@ Deployment API (operand workloads, all in the operand namespace —
   console URL anymore, `spec.ingress.consoleURL` on the Console CR must be
   set by the deployer — without it the main sync loop exits early and no
   operand is applied.
+- **Deployment-side Secret informers are name-scoped.** The operand
+  namespace on the deployment cluster is a foreign namespace — in
+  control-plane placement it is the HCP namespace, whose other Secrets
+  (service-network-admin kubeconfigs, KAS/etcd key material) the console
+  operator has no business reading. Every Secret the operator consumes
+  there is accessed by a fixed name, so in dual mode each gets one informer
+  per name (field selector `metadata.name`): the API server only serves and
+  the informer cache only holds those objects. Every other operand kind
+  (ConfigMaps — including the OIDC provider CA and custom-logo copies that
+  land there under guest-chosen names — Services, Deployments, PDBs, Routes
+  and ServiceAccounts) uses standard namespace-scoped informers. See
+  `pkg/console/starter/namescoped.go`.
+  Single-cluster mode keeps the namespace-wide informers unchanged.
 - **telemetry-config** is read from the config cluster's
   `openshift-console-operator` namespace. Dual-mode deployments wanting
   telemetry must provide it there.
@@ -192,6 +205,16 @@ owner-ref resolution, migration cleanup), and the standard
 metrics/healthz serving requires. The config cluster needs the existing
 payload ClusterRoles bound to the kubeconfig's identity, which already
 include cluster-scoped Node list/watch for the config-side informer.
+
+The operand Role mirrors the informer scoping: only Secret list/watch is
+name-restricted through `resourceNames` (the Secret informers'
+field-selected list/watch requests authorize against those rules on
+clusters running the `AuthorizeWithSelectors` feature — beta in kubernetes
+1.34; on older clusters grant Secret list/watch unscoped). Every other
+kind is listed namespace-wide by standard informers and stays wide, and
+`create` cannot be name-restricted. ConfigMaps and events stay wide for
+the guest-chosen OIDC CA and custom-logo names. See the Role header for
+the details.
 
 One inherent warning: library-go's startup topology detection reads
 `Infrastructure` through the operator's own credentials (the deployment

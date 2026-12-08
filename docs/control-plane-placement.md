@@ -92,9 +92,8 @@ CR observes a sanitized copy:
 - `spec.ingress.consoleURL` / `clientDownloadsURL` carry the **effective**
   values: a non-empty guest value (the user override) wins, the operator
   flags supply the platform defaults when the guest fields are empty, and a
-  guest value the operator cannot honor (wrong scheme, a non-DNS host, a
-  port where none is allowed, or a reserved platform first label — an SNI
-  name the platform router serves, see the route section below) is
+  guest value the operator cannot honor (wrong scheme, a non-DNS host, or
+  a port where none is allowed) is
   replaced by the operator value and counted
   as a clamp. A guest `clientDownloadsURL` is cleared while no downloads
   TLS proxy is present (`OAUTH_PROXY_IMAGE` unset: nothing could terminate
@@ -264,33 +263,26 @@ split the platform needs:
   a carried guest certificate covering the PLATFORM hostname is mounted
   on the bridge (or the downloads TLS sidecar) and served for that SNI.
   No route-TLS is ever written on the default routes.
-- **reserved platform hosts**: a host whose FIRST label is a reserved
-  platform label (`api`, `oauth`, `ignition`, `kas`, `kube-apiserver`,
-  `konnectivity`, `metrics` — the control-plane SNI names the platform
-  router serves as `<label>.<domain>`) never reaches a Route. The
-  CR-level clamp retracts a guest override claiming such a host to the
-  platform value, counted on `ConfigClamped` exactly like the
-  platform-domain rule below — so `consoleBaseAddress`, the OAuthClient
-  redirect URIs and the CLI download links never point at a host no
-  Route will serve. The route-side guard stays as the backstop, and its
-  `PlacementRouteHostClamped` event is config-anchored (it is a clamp
-  notification about guest configuration). Without the guard a guest
-  console-URL override of `https://oauth.<domain>` would
-  put the console Route onto the guest OAuth SNI name and shadow the real
-  OAuth backend in the router's name-sorted ACL evaluation.
-- **the platform base domain**: custom hostnames must sit OUTSIDE the
-  platform's base domain entirely. The operator derives the domain from the
+- **the platform base domain — the one-label boundary**: custom
+  hostnames must stay off the platform domain itself and its DIRECT
+  children. The operator derives the domain from the
   Infrastructure `apiServerURL` (the `-k8s-public-endpoint` source) by
   dropping the host's first label — `api.<cluster>.<domain>` →
   `<cluster>.<domain>` — and clamps a `consoleURL` or `clientDownloadsURL`
-  override equal to or under it to the platform value, counted on
-  `ConfigClamped`. Under the domain, a guest Route could shadow platform
-  names at deeper labels, and platform wildcard certificates could cover
-  the guest host (the coalescing hazard below). This replaces any
-  exact-API-hostname special case: the whole domain is off limits, not
-  just the reserved first labels (which the CR-level reserved-label rule
-  retracts first, the route-side guard remaining as the
-  SNI-shadowing backstop).
+  override equal to the domain or one label under it to the platform
+  value, counted on `ConfigClamped`. The boundary is exactly one label
+  because that is where the platform lives: the HCP private router serves
+  its platform names as exact full-hostname SNI ACLs (`acl is_X
+  req_ssl_sni -i <hostname>`, one per backend, control-plane backends
+  claiming their hosts first — no cross-domain or bare-label shadowing is
+  possible; the only colliding case is an exact platform name), and the
+  platform wildcard certificates cover `<label>.<domain>`. Deeper
+  subdomains are delegated territory — for example the guest ingress zone
+  (`console-openshift-console.apps.<domain>`), NS-delegated from the
+  platform — and MUST be allowed as custom hostnames: preserved
+  guest-side console URLs live there. Future platform enablement under
+  the per-cluster domain inherits this requirement: new platform names
+  land at one label, not deeper.
 
 ### The customRoutes contract (CPO-rendered)
 
@@ -454,8 +446,8 @@ secret (`--serving-cert-secret` / `--downloads-serving-cert-secret`, the
 CPO-provided certificates, always the fallback) — for the RESOLVED
 hostname, custom or platform: a guest certificate covering the platform
 hostname mounts too (the fold equivalence above). The custom Route
-follows the custom hostname with the reserved-platform-label guard and
-the creation-timing gate intact; only the certificate source changes.
+follows the custom hostname with the creation-timing gate intact; only
+the certificate source changes.
 
 **Platform hostname preservation.** The platform default hostname stays
 published and stable as the customer CNAME target through CPO's own

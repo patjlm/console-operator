@@ -45,10 +45,12 @@ import (
 	"github.com/openshift/console-operator/pkg/console/controllers/util"
 	"github.com/openshift/console-operator/pkg/console/placement"
 	deploymentsub "github.com/openshift/console-operator/pkg/console/subresource/deployment"
+	infrastructuresub "github.com/openshift/console-operator/pkg/console/subresource/infrastructure"
 	subresourceutil "github.com/openshift/console-operator/pkg/console/subresource/util"
 	"github.com/openshift/library-go/pkg/controller/controllercmd"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/configobserver/featuregates"
+	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/managementstatecontroller"
 	"github.com/openshift/library-go/pkg/operator/resourcesynccontroller"
 	"github.com/openshift/library-go/pkg/operator/staleconditions"
@@ -116,11 +118,15 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 	if placement.Enabled(placementOpts) && placementOpts.DownloadsURL != "" && !deploymentsub.HasDownloadsTLSProxy() {
 		return fmt.Errorf("--downloads-url requires OAUTH_PROXY_IMAGE (the oauth-proxy TLS sidecar terminates the downloads URL)")
 	}
+	// the clamp needs to know whether the downloads TLS sidecar will be
+	// emitted: a guest clientDownloadsURL override is cleared when nothing
+	// can terminate it
+	placementOpts.DownloadsTLSProxy = deploymentsub.HasDownloadsTLSProxy()
 	if placement.Enabled(placementOpts) {
-		klog.Infof("control-plane placement mode: serving cert secret %q, console URL %q", placementOpts.ServingCertSecretName, placementOpts.ConsoleURL)
+		klog.Infof("control-plane placement mode: serving cert secret %q, downloads serving cert secret %q, console URL %q", placementOpts.ServingCertSecretName, placement.EffectiveDownloadsServingCertSecretName(placementOpts), placementOpts.ConsoleURL)
 	}
 
-	cl, err := buildClients(configAPI, deployAPI)
+	cl, err := buildClients(configAPI, deployAPI, placementOpts)
 	if err != nil {
 		return err
 	}
@@ -147,17 +153,38 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 	// references.
 	subresourceutil.SetOwnerRefsEnabled(!cl.dualMode)
 
-	recorder := controllerContext.EventRecorder
+	// In dual mode these are NOT the controllerContext recorder: that one
+	// is built from --kubeconfig, i.e. the config API, while the events are
+	// anchored to objects on both clusters. See newEventRecorders: the
+	// deployment recorder carries the in-cluster identity for
+	// deployment-anchored events, the config recorder the minted identity
+	// for config-anchored ones (Console CR clamps, ClusterOperator status,
+	// OAuthClient, feature gates). In single mode both are the
+	// controllerContext recorder and nothing changes.
+	recorders := newEventRecorders(ctx, controllerContext, cl)
+
+	// The operator client read by controllers that gate on the CR's
+	// managementState but must observe the placement clamp: the resource
+	// syncer skips every copy while the RAW guest CR reads Removed (the
+	// HostedCluster owns lifecycle, the clamp reports Managed), and the
+	// status-writing controllers below would mirror the raw state into the
+	// ClusterOperator (ManagementStateDegraded, Upgradeable=False) that the
+	// clamps are supposed to neutralize. In placement mode they read the
+	// clamped state instead; writes pass through unchanged.
+	clampedOperatorClient := placement.NewClampedOperatorClient(cl.operatorClient, placementOpts)
 
 	versionGetter := status.NewVersionGetter()
 
-	resourceSyncerInformers, resourceSyncer := getResourceSyncer(controllerContext, cl.configKubeClient, cl.deployKubeClient, cl.dualMode, cl.operatorClient)
+	// the resource syncer copies config maps into the operand namespace:
+	// its events describe the deployment-side copies
+	resourceSyncerInformers, resourceSyncer := getResourceSyncer(recorders.deploy, cl.configKubeClient, cl.deployKubeClient, cl.dualMode, clampedOperatorClient, cl.operandSyncerFactory)
 
+	// watches the guest Authentication CR: config-anchored
 	oauthClientsSwitchedInformer := util.NewSwitchedInformer(ctx,
 		cl.oauthClient,
 		resync,
 		cl.configInformers.Config().V1().Authentications(),
-		recorder,
+		recorders.config,
 	)
 
 	err = startStaticResourceSyncing(resourceSyncer)
@@ -172,7 +199,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		desiredVersion, missingVersion,
 		cl.configInformers.Config().V1().ClusterVersions(),
 		cl.configInformers.Config().V1().FeatureGates(),
-		controllerContext.EventRecorder,
+		// feature gate detection reads the guest ClusterVersion and
+		// FeatureGate: config-anchored
+		recorders.config,
 	)
 
 	cl.configInformers.Start(ctx.Done())
@@ -216,15 +245,20 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 	// The Console (operator CR) informer is wrapped once in placement mode:
 	// every controller reading the CR through it observes the sanitization
 	// (managementState Managed, spec.route/spec.ingress/operator overrides
-	// clamped to operator-side values). In cluster mode the informer passes
-	// through unchanged. The main console operator is deliberately given the
-	// RAW informer instead: it clamps the CR itself in its sync so the clamp
-	// reasons are computed fresh from the raw CR on every sync (the
-	// ConfigClamped condition clears when the guest admin cleans the CR).
+	// clamped to operator-side values, and the custom-hostname certificate
+	// clamps: a custom hostname without its covering guest certificate
+	// stays retracted to the platform hostname). In cluster mode the
+	// informer passes through unchanged. The main console operator is
+	// deliberately given the RAW informer instead: it clamps the CR itself
+	// in its sync so the clamp reasons are computed fresh from the raw CR
+	// on every sync (the ConfigClamped condition clears when the guest
+	// admin cleans the CR).
 	rawConsoleInformer := cl.operatorConfigInformers.Operator().V1().Consoles()
+	certState := operandCertState(cl)
 	consoleInformer := placement.NewConsoleInformerWrapper(
 		rawConsoleInformer,
 		placementOpts,
+		certState,
 	)
 
 	// TODO: rearrange these into informer,client pairs, NOT separated.
@@ -240,20 +274,23 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.operatorConfigClient.OperatorV1(),
 		rawConsoleInformer, // OperatorConfig (raw: the operator clamps it itself)
 		// core resources
-		cl.deployKubeClient.CoreV1(),           // Secrets, ConfigMaps, Service
-		cl.kubeInformersNamespaced.Core().V1(), // Secrets, ConfigMaps, Service
+		cl.deployKubeClient.CoreV1(), // Secrets, ConfigMaps, Service
+		// operand informers (name-scoped composites in dual mode)
+		cl.operandSecrets,
+		cl.operandConfigMaps,
+		cl.operandServices,
 		// config-side core resources
 		cl.configKubeClient.CoreV1(),                         // public-console-config writes
 		cl.kubeInformersConfigNamespaced.Core().V1().Nodes(), // Nodes
 		// deployments
 		cl.deployKubeClient.AppsV1(),
-		cl.kubeInformersNamespaced.Apps().V1().Deployments(), // Deployments
+		cl.operandDeployments, // Deployments
 		cl.kubeInformersMonitoringNamespaced.Apps().V1().Deployments(),
 		// oauth
 		oauthClientsSwitchedInformer,
 		// routes
 		cl.routesClient.RouteV1(),
-		cl.routesInformersNamespaced.Route().V1().Routes(), // Route
+		cl.operandRoutes, // Route
 		// plugins
 		cl.consoleInformers.Console().V1().ConsolePlugins(),
 		// openshift
@@ -264,8 +301,8 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.kubeInformersManagedNamespaced.Core().V1(), // Managed ConfigMaps
 		// event handling
 		versionGetter,
-		recorder,
-		resourceSyncer,
+		recorders.deploy,
+		recorders.config, // config-side events (guest Console CR clamps, public config)
 		// placement mode
 		placementOpts,
 	)
@@ -275,15 +312,16 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.oauthClient,
 		cl.configInformers.Config().V1().Authentications(),
 		consoleInformer, // OperatorConfig (sanitized in placement mode)
-		cl.routesInformersNamespaced.Route().V1().Routes(),
+		cl.operandRoutes,
 		cl.configInformers.Config().V1().Ingresses(),
 		cl.configInformers.Config().V1().Infrastructures(),
 		cl.configInformers.Config().V1().ClusterVersions(),
-		cl.kubeInformersNamespaced.Core().V1().Secrets(),
+		cl.operandSecrets,
 		oauthClientsSwitchedInformer,
 		// placement mode
 		placementOpts,
-		recorder,
+		// the OAuthClient is a guest object: config-anchored
+		recorders.config,
 	)
 
 	oauthClientSecretController := oauthclientsecret.NewOAuthClientSecretController(
@@ -292,8 +330,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.configInformers.Config().V1().Authentications(),
 		consoleInformer, // OperatorConfig (sanitized in placement mode)
 		cl.kubeInformersConfigNamespaced.Core().V1().Secrets(),
-		cl.kubeInformersNamespaced.Core().V1().Secrets(),
-		recorder,
+		cl.operandSecrets,
+		// the applied object is the operand secret: deployment-anchored
+		recorders.deploy,
 	)
 
 	externalOIDCEnabled := featureGates.Enabled("ExternalOIDC")
@@ -317,11 +356,15 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.configClient.ConfigV1().Authentications(),
 		consoleInformer, // OperatorConfig (sanitized in placement mode)
 		cl.kubeInformersConfigNamespaced.Core().V1().ConfigMaps(),
-		cl.kubeInformersNamespaced.Core().V1().Secrets(),
-		cl.kubeInformersNamespaced.Core().V1().ConfigMaps(),
-		cl.kubeInformersNamespaced.Apps().V1().Deployments(),
+		cl.operandSecrets,
+		cl.operandConfigMaps,
+		cl.operandDeployments,
 		externalOIDCEnabled,
-		recorder,
+		// placement mode: the provider CA copy lands under its fixed
+		// operand name (console-oidc-provider-ca)
+		placementOpts,
+		// the applied object is the operand CA ConfigMap: deployment-anchored
+		recorders.deploy,
 	)
 
 	cliOIDCClientStatusController := clioidcclientstatus.NewCLIOIDCClientStatusController(
@@ -330,7 +373,8 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.configClient.ConfigV1().Authentications(),
 		consoleInformer, // OperatorConfig (sanitized in placement mode)
 		externalOIDCEnabled,
-		recorder,
+		// writes the guest Authentication status: config-anchored
+		recorders.config,
 	)
 
 	// In placement mode no operand ServiceAccounts are created: the
@@ -347,10 +391,10 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 			// operator
 			cl.operatorConfigInformers.Operator().V1().Consoles(),
 
-			cl.deployKubeClient.CoreV1(),                             // ServiceAccount
-			cl.kubeInformersNamespaced.Core().V1().ServiceAccounts(), // ServiceAccount
+			cl.deployKubeClient.CoreV1(), // ServiceAccount
+			cl.operandServiceAccounts,    // ServiceAccount
 
-			recorder,
+			recorders.deploy,
 			api.OpenShiftConsoleServiceAccountName,
 			api.OpenShiftConsoleName, // controller name
 		)
@@ -362,10 +406,10 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 			// operator
 			cl.operatorConfigInformers.Operator().V1().Consoles(),
 
-			cl.deployKubeClient.CoreV1(),                             // ServiceAccount
-			cl.kubeInformersNamespaced.Core().V1().ServiceAccounts(), // ServiceAccount
+			cl.deployKubeClient.CoreV1(), // ServiceAccount
+			cl.operandServiceAccounts,    // ServiceAccount
 
-			recorder,
+			recorders.deploy,
 
 			api.OpenShiftConsoleDownloadsServiceAccountName,
 			api.DownloadsResourceName,
@@ -379,13 +423,17 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		// operator
 		consoleInformer, // OperatorConfig (sanitized in placement mode)
 
-		cl.deployKubeClient.AppsV1(),                         // Deployments
-		cl.kubeInformersNamespaced.Apps().V1().Deployments(), // Deployments
+		cl.deployKubeClient.AppsV1(), // Deployments
+		cl.operandDeployments,        // Deployments
 		// placement mode: scheduling template ConfigMap
 		placementOpts,
-		cl.kubeInformersNamespaced.Core().V1().ConfigMaps(),
+		cl.operandConfigMaps,
+		// placement mode: the carried guest custom-certificate secret
+		// (operand namespace; watched by name)
+		cl.operandSecrets,
 
-		recorder,
+		// the applied object is the operand Deployment: deployment-anchored
+		recorders.deploy,
 	)
 
 	cliDownloadsController := clidownloads.NewCLIDownloadsSyncController(
@@ -398,11 +446,12 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		consoleInformer,    // OperatorConfig (sanitized in placement mode)
 		cl.configInformers, // Config
 		cl.consoleInformers.Console().V1().ConsoleCLIDownloads(), // ConsoleCliDownloads
-		cl.routesInformersNamespaced.Route().V1().Routes(),       // Routes
+		cl.operandRoutes, // Routes
 		// placement mode
 		placementOpts,
-		// events
-		recorder,
+		// events: the applied objects are guest ConsoleCLIDownload CRs —
+		// config-anchored
+		recorders.config,
 	)
 
 	consoleServiceController := service.NewServiceSyncController(
@@ -414,12 +463,12 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.operatorClient,
 		cl.deployKubeClient.CoreV1(), // only needs to interact with the service resource
 		// informers
-		consoleInformer, // OperatorConfig (sanitized in placement mode)
-		cl.kubeInformersNamespaced.Core().V1().Services(), // Services
+		consoleInformer,    // OperatorConfig (sanitized in placement mode)
+		cl.operandServices, // Services
 		// placement mode
 		placementOpts,
 		// events
-		recorder,
+		recorders.deploy,
 	)
 
 	downloadsServiceController := service.NewServiceSyncController(
@@ -431,12 +480,12 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		// clients
 		cl.deployKubeClient.CoreV1(), // only needs to interact with the service resource
 		// informers
-		consoleInformer, // OperatorConfig (sanitized in placement mode)
-		cl.kubeInformersNamespaced.Core().V1().Services(), // Services
+		consoleInformer,    // OperatorConfig (sanitized in placement mode)
+		cl.operandServices, // Services
 		// placement mode
 		placementOpts,
 		// events
-		recorder,
+		recorders.deploy,
 	)
 
 	var consoleRouteController, downloadsRouteController interface {
@@ -453,6 +502,37 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 	if cl.dualMode {
 		klog.Info("dual-API mode: route and health-check controllers are disabled, the deployment cluster's operator owns Routes")
 	}
+	// ...except in placement mode: upstream's two-route model applies —
+	// the DEFAULT console/downloads Routes are platform-owned (CPO), and
+	// the operator manages ONLY the custom Routes (console-custom /
+	// downloads-custom, created while a custom hostname is active; see
+	// PlacementRouteController).
+	var placementRouteController factory.Controller
+	if placement.Enabled(placementOpts) {
+		placementRouteController = route.NewPlacementRouteController(
+			// clients
+			cl.operatorClient,
+			// JSON route client: the deployment cluster may serve Routes as a
+			// CRD, which cannot decode protobuf request bodies
+			cl.routesJSONClient.RouteV1(),
+			// informers
+			consoleInformer, // OperatorConfig (sanitized in placement mode)
+			cl.operandRoutes,
+			// the scheduling template: the CPO-rendered customRoutes
+			// contract the custom Routes are built from
+			cl.operandConfigMaps,
+			// the operand deployments and ReplicaSets: the creation-timing
+			// gate reads the rollout state
+			cl.operandDeployments,
+			cl.operandReplicaSets,
+			cl.operandSecrets,
+			// placement mode
+			placementOpts,
+			// events: the controller emits no events of its own — its
+			// failures surface as conditions on the operator config
+			recorders.deploy,
+		)
+	}
 	if !skipRouteControllers {
 		consoleRouteController = route.NewRouteSyncController(
 			api.OpenShiftConsoleRouteName,
@@ -467,9 +547,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 			cl.operatorConfigInformers.Operator().V1().Consoles(),
 			cl.operatorConfigInformers.Operator().V1().IngressControllers(),
 			cl.kubeInformersConfigNamespaced.Core().V1().Secrets(), // `openshift-config` namespace informers
-			cl.routesInformersNamespaced.Route().V1().Routes(),
+			cl.operandRoutes,
 			// events
-			recorder,
+			recorders.deploy,
 		)
 
 		downloadsRouteController = route.NewRouteSyncController(
@@ -485,9 +565,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 			cl.operatorConfigInformers.Operator().V1().Consoles(),
 			cl.operatorConfigInformers.Operator().V1().IngressControllers(),
 			cl.kubeInformersConfigNamespaced.Core().V1().Secrets(), // `openshift-config` namespace informers
-			cl.routesInformersNamespaced.Route().V1().Routes(),
+			cl.operandRoutes,
 			// events
-			recorder,
+			recorders.deploy,
 		)
 
 		consoleRouteHealthCheckController = healthcheck.NewHealthCheckController(
@@ -497,11 +577,14 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 			cl.operatorClient,
 			// route
 			cl.operatorConfigInformers.Operator().V1().Consoles(),
-			cl.configInformers,                     // Config
-			cl.kubeInformersNamespaced.Core().V1(), // `openshift-console` namespace informers
-			cl.routesInformersNamespaced.Route().V1().Routes(),
+			cl.configInformers, // Config
+			// `openshift-console` namespace informers: this controller only
+			// runs in single mode, where the operand namespace factory is the
+			// standard namespace-wide one
+			cl.kubeInformersNamespaced.Core().V1(),
+			cl.operandRoutes,
 			// events
-			recorder,
+			recorders.deploy,
 		)
 	}
 
@@ -512,8 +595,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.operatorClient,
 		consoleInformer, // OperatorConfig (sanitized in placement mode)
 		cl.consoleClient.ConsoleV1().ConsoleNotifications(),
-		//events
-		recorder,
+		//events: the ConsoleNotification CRs are guest objects —
+		// config-anchored
+		recorders.config,
 	)
 
 	versionRecorder := status.NewVersionGetter()
@@ -553,7 +637,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		// operator client
 		cl.operatorClient,
 		versionRecorder,
-		controllerContext.EventRecorder,
+		// the ClusterOperator lives on the guest: config-anchored, so the
+		// guest admin sees the status-change events next to the object
+		recorders.config,
 		clock.RealClock{},
 	)
 
@@ -646,7 +732,8 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		"RemoveStaleConditionsController",
 		staleConditions,
 		cl.operatorClient,
-		controllerContext.EventRecorder,
+		// conditions on the guest Console CR: config-anchored
+		recorders.config,
 	)
 
 	// The migration cleanup controller deletes resources in the operator's
@@ -661,7 +748,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 
 	migrationCleanupController := migration.NewMigrationCleanupController(
 		migrationKubeClient,
-		recorder,
+		// cleans up in the operator's own namespace on the cluster the pod
+		// runs on: deployment-anchored
+		recorders.deploy,
 	)
 
 	consolePDBController := pdb.NewPodDisruptionBudgetController(
@@ -671,9 +760,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		consoleInformer, // OperatorConfig (sanitized in placement mode)
 		cl.policyClient,
 		// informers
-		cl.kubeInformersNamespaced.Policy().V1().PodDisruptionBudgets(),
-		//events
-		recorder,
+		cl.operandPDBs,
+		//events: operand PDBs — deployment-anchored
+		recorders.deploy,
 	)
 
 	downloadsPDBController := pdb.NewPodDisruptionBudgetController(
@@ -683,9 +772,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		consoleInformer, // OperatorConfig (sanitized in placement mode)
 		cl.policyClient,
 		// informers
-		cl.kubeInformersNamespaced.Policy().V1().PodDisruptionBudgets(),
-		//events
-		recorder,
+		cl.operandPDBs,
+		//events: operand PDBs — deployment-anchored
+		recorders.deploy,
 	)
 
 	// Create the StorageVersionMigration controller
@@ -693,12 +782,16 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.operatorClient,
 		cl.dynamicClient,
 		cl.dynamicInformers,
-		recorder,
+		// migrates config-side resources: config-anchored
+		recorders.config,
 	)
 
-	configUpgradeableController := unsupportedconfigoverridescontroller.NewUnsupportedConfigOverridesController("UnsupportedConfigOverridesController", cl.operatorClient, controllerContext.EventRecorder)
-	logLevelController := loglevel.NewClusterOperatorLoggingController(cl.operatorClient, controllerContext.EventRecorder)
-	managementStateController := managementstatecontroller.NewOperatorManagementStateController(api.ClusterOperatorName, cl.operatorClient, controllerContext.EventRecorder)
+	// The status-writing controllers below read the guest Console CR
+	// through the clamped operator client built above (see the comment
+	// there).
+	configUpgradeableController := unsupportedconfigoverridescontroller.NewUnsupportedConfigOverridesController("UnsupportedConfigOverridesController", clampedOperatorClient, recorders.config)
+	logLevelController := loglevel.NewClusterOperatorLoggingController(clampedOperatorClient, recorders.config)
+	managementStateController := managementstatecontroller.NewOperatorManagementStateController(api.ClusterOperatorName, clampedOperatorClient, recorders.config)
 
 	// Config observer watches APIServer and writes TLS config to Console CR's observedConfig.
 	// tlsGroups is gated on the TLSGroupPreferences feature gate; FIPS mode is resolved once
@@ -707,7 +800,8 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		cl.operatorClient,
 		cl.configInformers,
 		resourceSyncer,
-		recorder,
+		// observes guest config into the Console CR: config-anchored
+		recorders.config,
 		featureGates.Enabled(tlsGroupPreferencesFeatureGate),
 		consoleapiserver.IsFIPSEnabled(),
 	)
@@ -717,7 +811,10 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 	}{
 		cl.apiextensionsInformers,
 		cl.configInformers,
-		cl.kubeInformersNamespaced,
+		// every deployment-side operand informer (the namespace-wide
+		// factories in single mode, the name-scoped composites in dual
+		// mode, including the routes)
+		informerStartFunc(cl.startOperandInformers),
 		cl.kubeInformersConfigNamespaced,
 		cl.kubeInformersManagedNamespaced,
 		cl.kubeInformersMonitoringNamespaced,
@@ -725,7 +822,6 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 		resourceSyncerInformers,
 		cl.operatorConfigInformers,
 		cl.consoleInformers,
-		cl.routesInformersNamespaced,
 		cl.dynamicInformers,
 		oauthClientsSwitchedInformer,
 	} {
@@ -767,6 +863,9 @@ func RunOperator(ctx context.Context, controllerContext *controllercmd.Controlle
 			consoleRouteHealthCheckController,
 		)
 	}
+	if placementRouteController != nil {
+		controllers = append(controllers, placementRouteController)
+	}
 	for _, controller := range controllers {
 		go controller.Run(ctx, 1)
 	}
@@ -797,7 +896,7 @@ func startStaticResourceSyncing(resourceSyncer *resourcesynccontroller.ResourceS
 	)
 }
 
-func getResourceSyncer(controllerContext *controllercmd.ControllerContext, configKubeClient, deployKubeClient kubernetes.Interface, dualMode bool, operatorClient v1helpers.OperatorClient) (v1helpers.KubeInformersForNamespaces, *resourcesynccontroller.ResourceSyncController) {
+func getResourceSyncer(recorder events.Recorder, configKubeClient, deployKubeClient kubernetes.Interface, dualMode bool, operatorClient v1helpers.OperatorClient, operandSyncerFactory informers.SharedInformerFactory) (v1helpers.KubeInformersForNamespaces, *resourcesynccontroller.ResourceSyncController) {
 	if !dualMode {
 		// single mode: unchanged construction; configKubeClient and
 		// deployKubeClient alias one instance here
@@ -813,14 +912,20 @@ func getResourceSyncer(controllerContext *controllercmd.ControllerContext, confi
 			resourceSyncerInformers,
 			v1helpers.CachedSecretGetter(deployKubeClient.CoreV1(), resourceSyncerInformers),
 			v1helpers.CachedConfigMapGetter(deployKubeClient.CoreV1(), resourceSyncerInformers),
-			controllerContext.EventRecorder,
+			recorder,
 		)
 		return resourceSyncerInformers, resourceSyncer
 	}
 
 	// dual mode: the sync rules copy resources from config namespaces into
 	// the operand namespace, so the informer map reads each namespace from
-	// the API that owns it while the deployment client carries the writes
+	// the API that owns it while the deployment client carries the writes.
+	// The operand entry is the name-scoped shim (see namescoped.go): the
+	// resource syncer registers ConfigMap and Secret informers for every
+	// namespace in this map unconditionally, and a plain factory here would
+	// list every Secret in the operand (HCP) namespace — the shim serves
+	// the name-scoped Secret composite and the (namespace-wide, documented)
+	// ConfigMap informer instead, sharing the operator's informers.
 	resourceSyncerInformers := mixedKubeInformersForNamespaces{
 		api.OpenShiftConfigNamespace: informers.NewSharedInformerFactoryWithOptions(
 			configKubeClient,
@@ -832,11 +937,11 @@ func getResourceSyncer(controllerContext *controllercmd.ControllerContext, confi
 			resync,
 			informers.WithNamespace(api.OpenShiftConfigManagedNamespace),
 		),
-		api.OperandNamespace(): informers.NewSharedInformerFactoryWithOptions(
-			deployKubeClient,
-			resync,
-			informers.WithNamespace(api.OperandNamespace()),
-		),
+		// NOTE: both custom-certificate carry sources (the console one named
+		// by spec.route.secret and the fixed-name downloads one) live in
+		// openshift-config, the standard OpenShift config namespace — the
+		// entry above already serves the resource syncer's informers for it.
+		api.OperandNamespace(): operandSyncerFactory,
 	}
 	resourceSyncer := resourcesynccontroller.NewResourceSyncController(
 		"console",
@@ -844,7 +949,7 @@ func getResourceSyncer(controllerContext *controllercmd.ControllerContext, confi
 		resourceSyncerInformers,
 		v1helpers.CachedSecretGetter(deployKubeClient.CoreV1(), resourceSyncerInformers),
 		v1helpers.CachedConfigMapGetter(deployKubeClient.CoreV1(), resourceSyncerInformers),
-		controllerContext.EventRecorder,
+		recorder,
 	)
 	return resourceSyncerInformers, resourceSyncer
 }
@@ -921,4 +1026,24 @@ func deduplicateObjectReferences(objs []configv1.ObjectReference) []configv1.Obj
 		}
 	}
 	return result
+}
+
+// operandCertState builds the custom-certificate state provider the
+// Console informer wrapper evaluates on every read: the two carried guest
+// certificates, read fail-soft from the operand-namespace secret lister
+// (the scoped dual-mode informer watches every fixed name involved), plus
+// the platform domain (the Infrastructure apiServerURL — see
+// placement.PlatformDomain) the domain rule evaluates; a missing
+// Infrastructure CR skips that rule. The platform certificates are not
+// read: they mount by name and nothing evaluates their material.
+func operandCertState(cl *operatorClients) placement.CertStateProvider {
+	infrastructureLister := cl.configInformers.Config().V1().Infrastructures().Lister()
+	return func() placement.CustomCertState {
+		lister := cl.operandSecrets.Lister().Secrets(api.OperandNamespace())
+		state := placement.ReadCustomCertState(placement.FailSoftSecretGetter(lister))
+		if infra, err := infrastructureLister.Get(api.ConfigResourceName); err == nil {
+			state.PlatformDomain = placement.PlatformDomain(infrastructuresub.GetAPIServerURL(infra))
+		}
+		return state
+	}
 }

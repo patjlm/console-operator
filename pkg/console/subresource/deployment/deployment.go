@@ -134,6 +134,10 @@ func DefaultDeployment(
 		&operatorConfig.Spec.Customization,
 		placementOpts,
 		scheduling,
+		// the fetched serving-cert secret's name is the effective one: the
+		// carried guest certificate in placement mode when it covers the
+		// custom console hostname (see placement.ResolveConsoleServingCert)
+		consoleServingCertSecret,
 	)
 	withConsoleContainerImage(deployment, operatorConfig, proxyConfig, placementOpts)
 	util.AddOwnerRef(deployment, util.OwnerRefFrom(operatorConfig))
@@ -155,6 +159,11 @@ func DefaultDownloadsDeployment(
 	infrastructureConfig *configv1.Infrastructure,
 	placementOpts *placement.Options,
 	scheduling *placement.Scheduling,
+	// the carried guest custom-certificate secret (operand namespace,
+	// possibly nil): when a custom downloads hostname is active and the
+	// certificate covers it, the TLS sidecar mounts it instead of the
+	// platform downloads secret (see placement.ResolveDownloadsServingCert)
+	customCertSecret *corev1.Secret,
 ) *appsv1.Deployment {
 	downloadsDeployment := resourceread.ReadDeploymentV1OrDie(
 		bindata.MustAsset("assets/deployments/downloads-deployment.yaml"),
@@ -163,7 +172,8 @@ func DefaultDownloadsDeployment(
 	// parameterized one
 	downloadsDeployment.Namespace = api.OperandNamespace()
 	if placement.Enabled(placementOpts) {
-		withDownloadsPlacement(downloadsDeployment, placementOpts, scheduling)
+		downloadsCertName, _ := placement.ResolveDownloadsServingCert(operatorConfig.Spec.Ingress.ClientDownloadsURL, customCertSecret, placementOpts)
+		withDownloadsPlacement(downloadsDeployment, placementOpts, scheduling, downloadsCertName)
 	} else {
 		withReplicas(downloadsDeployment, infrastructureConfig)
 		withAffinity(downloadsDeployment, infrastructureConfig, "downloads")
@@ -367,11 +377,12 @@ func withConsoleVolumes(
 	customization *operatorv1.ConsoleCustomization,
 	placementOpts *placement.Options,
 	scheduling *placement.Scheduling,
+	consoleServingCertSecret *corev1.Secret,
 ) {
 	volumeConfigs := defaultVolumeConfig()
 
 	if placement.Enabled(placementOpts) {
-		volumeConfigs = withPlacementVolumeConfig(volumeConfigs, placementOpts, scheduling)
+		volumeConfigs = withPlacementVolumeConfig(volumeConfigs, placementOpts, scheduling, consoleServingCertSecret)
 		// Fail-soft while the guest-side OAuth client registration is
 		// missing: the operand secret does not exist yet and the bridge runs
 		// with authType disabled, so the /var/oauth-config volume is dropped
@@ -388,11 +399,18 @@ func withConsoleVolumes(
 		volumeConfigs = append(volumeConfigs, trustedCAVolume())
 	}
 
+	// the logo copy destinations: in placement mode the copies land under
+	// the fixed slot names (see placement.LogoCopyDestinations), so each
+	// volume references its copy's fixed name while keeping the
+	// guest-chosen volume name — and mount path /var/logo/<name>/: the
+	// console-config references the guest names, and the operand resolves
+	// the logo files through them
+	logoDestinations := placement.LogoCopyDestinations(customization, placementOpts)
 	if len(customization.Logos) > 0 {
-		volumeConfigs = withCustomLogoVolumes(volumeConfigs, customization.Logos)
+		volumeConfigs = withCustomLogoVolumes(volumeConfigs, customization.Logos, logoDestinations)
 		// TODO remove deprecated CustomLogoFile API
 	} else if customization.CustomLogoFile.Name != "" && customization.CustomLogoFile.Key != "" {
-		volumeConfigs = append(volumeConfigs, customLogoVolume(customization.CustomLogoFile.Name))
+		volumeConfigs = append(volumeConfigs, customLogoVolume(customization.CustomLogoFile.Name, logoDestinations[customization.CustomLogoFile.Name]))
 	}
 
 	if oauthServingCert != nil {
@@ -469,14 +487,17 @@ func withConsoleVolumes(
 
 // withPlacementVolumeConfig adapts the standard operand volumes for
 // placement mode: the serving-cert volume is backed by the provided secret
-// (volume name and mount path stay fixed), the service-ca volume is backed
-// by the HCP-namespace guest bundle instead of the operator-created
-// service-ca ConfigMap, and the guest KAS CA plus the token-minter's shared
-// token file are mounted on the bridge container.
-func withPlacementVolumeConfig(volumeConfigs []volumeConfig, opts *placement.Options, scheduling *placement.Scheduling) []volumeConfig {
+// — the effective one, which is the carried guest certificate when it
+// covers the custom console hostname (the fetched secret's name; falling
+// back to --serving-cert-secret for an unnamed test secret) — the
+// service-ca volume is backed by the HCP-namespace guest bundle instead of
+// the operator-created service-ca ConfigMap, and the guest KAS CA plus the
+// token-minter's shared token file are mounted on the bridge container.
+func withPlacementVolumeConfig(volumeConfigs []volumeConfig, opts *placement.Options, scheduling *placement.Scheduling, consoleServingCertSecret *corev1.Secret) []volumeConfig {
+	servingCertSecretName := placement.EffectiveConsoleServingCertSecretName(consoleServingCertSecret, opts)
 	for i := range volumeConfigs {
 		if volumeConfigs[i].name == api.ConsoleServingCertName {
-			volumeConfigs[i].sourceName = opts.ServingCertSecretName
+			volumeConfigs[i].sourceName = servingCertSecretName
 		}
 		if volumeConfigs[i].name == api.ServiceCAConfigMapName {
 			// the HCP-namespace bundle replaces the operand asset; the
@@ -512,7 +533,7 @@ func withPlacementVolumeConfig(volumeConfigs []volumeConfig, opts *placement.Opt
 	return volumeConfigs
 }
 
-func withCustomLogoVolumes(volumeConfig []volumeConfig, customLogos []operatorv1.Logo) []volumeConfig {
+func withCustomLogoVolumes(volumeConfig []volumeConfig, customLogos []operatorv1.Logo, logoDestinations map[string]string) []volumeConfig {
 	if len(customLogos) == 0 {
 		return volumeConfig
 	}
@@ -537,7 +558,7 @@ func withCustomLogoVolumes(volumeConfig []volumeConfig, customLogos []operatorv1
 
 	// Add each to volume config
 	for _, name := range keys {
-		volumeConfig = append(volumeConfig, customLogoVolume(name))
+		volumeConfig = append(volumeConfig, customLogoVolume(name, logoDestinations[name]))
 	}
 	return volumeConfig
 }
@@ -762,11 +783,20 @@ func trustedCAVolume() volumeConfig {
 	}
 }
 
-func customLogoVolume(name string) volumeConfig {
-	return volumeConfig{
+// customLogoVolume builds the volume for one guest logo ConfigMap: the
+// volume name and mount path keep the guest source name (the
+// console-config references it); destination is the operand-namespace
+// copy the volume is backed by — the fixed slot name in placement mode,
+// empty (the volume name) in cluster mode.
+func customLogoVolume(name, destination string) volumeConfig {
+	volume := volumeConfig{
 		name:        name,
 		path:        fmt.Sprintf("/var/logo/%s/", name),
 		isConfigMap: true}
+	if destination != "" && destination != name {
+		volume.sourceName = destination
+	}
+	return volume
 }
 
 func oauthServingCertVolumeConfig() volumeConfig {

@@ -194,12 +194,12 @@ func TestDefaultDeployment(t *testing.T) {
 	withConsoleContainerImage(consoleDeploymentTemplate, consoleOperatorConfig, proxyConfig, nil)
 	withConsoleVolumes(consoleDeploymentTemplate, &corev1.ConfigMap{
 		Data: map[string]string{"ca-bundle.crt": "test"},
-	}, nil, trustedCAConfigMapEmpty, nil, nil, &operatorsv1.ConsoleCustomization{}, nil, nil)
+	}, nil, trustedCAConfigMapEmpty, nil, nil, &operatorsv1.ConsoleCustomization{}, nil, nil, nil)
 	consoleDeploymentContainer := consoleDeploymentTemplate.Spec.Template.Spec.Containers[0]
 	consoleDeploymentVolumes := consoleDeploymentTemplate.Spec.Template.Spec.Volumes
 	withConsoleVolumes(consoleDeploymentTemplate, &corev1.ConfigMap{
 		Data: map[string]string{"ca-bundle.crt": "test"},
-	}, nil, trustedCAConfigMapSet, nil, nil, &operatorsv1.ConsoleCustomization{}, nil, nil)
+	}, nil, trustedCAConfigMapSet, nil, nil, &operatorsv1.ConsoleCustomization{}, nil, nil, nil)
 	consoleDeploymentContainerTrusted := consoleDeploymentTemplate.Spec.Template.Spec.Containers[0]
 	consoleDeploymentVolumesTrusted := consoleDeploymentTemplate.Spec.Template.Spec.Volumes
 
@@ -1501,6 +1501,7 @@ func TestWithConsoleVolumes(t *testing.T) {
 				tt.args.customization,
 				nil,
 				nil,
+				nil, // consoleServingCertSecret
 			)
 			if diff := deep.Equal(tt.args.deployment, tt.want); diff != nil {
 				t.Error(diff)
@@ -2065,7 +2066,7 @@ func TestDefaultDownloadsDeployment(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if diff := deep.Equal(DefaultDownloadsDeployment(tt.args.config, tt.args.infrastructure, nil, nil), tt.want); diff != nil {
+			if diff := deep.Equal(DefaultDownloadsDeployment(tt.args.config, tt.args.infrastructure, nil, nil, nil), tt.want); diff != nil {
 				t.Error(diff)
 			}
 		})

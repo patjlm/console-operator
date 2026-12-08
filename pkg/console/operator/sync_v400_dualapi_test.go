@@ -14,7 +14,11 @@ import (
 	clocktesting "k8s.io/utils/clock/testing"
 
 	"github.com/openshift/console-operator/pkg/api"
+	"github.com/openshift/console-operator/pkg/console/placement"
+	"github.com/openshift/console-operator/pkg/console/status"
+	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
+	v1helpers "github.com/openshift/library-go/pkg/operator/v1helpers"
 )
 
 // newDualModeOperatorClients builds two fake core clientsets standing in for
@@ -86,5 +90,46 @@ func TestSyncServiceCAConfigMapWritesToDeploymentSide(t *testing.T) {
 		Get(context.Background(), "service-ca", metav1.GetOptions{})
 	if err == nil {
 		t.Error("service-ca configmap leaked to the config side")
+	}
+}
+
+// The PlacementConfigClamped event is about the guest Console CR, so it
+// must be recorded through the config recorder — the deployment recorder
+// (still passed to the sync context for the operand-anchored events) must
+// not carry it.
+func TestPlacementClampEventUsesConfigRecorder(t *testing.T) {
+	deployRecorder := events.NewInMemoryRecorder("deploy", clocktesting.NewFakePassiveClock(time.Now()))
+	configRecorder := events.NewInMemoryRecorder("config", clocktesting.NewFakePassiveClock(time.Now()))
+	operatorClient := v1helpers.NewFakeOperatorClient(
+		&operatorv1.OperatorSpec{ManagementState: operatorv1.Managed},
+		&operatorv1.OperatorStatus{},
+		nil,
+	)
+	co := &consoleOperator{
+		operatorClient: operatorClient,
+		placement:      &placement.Options{Mode: placement.ModeControlPlane},
+		configRecorder: configRecorder,
+	}
+
+	// first observation of non-empty clamp reasons: the transition fires
+	// the event
+	co.addPlacementClampCondition(
+		status.NewStatusHandler(operatorClient),
+		factory.NewSyncContext("test", deployRecorder),
+		&operatorv1.Console{},
+		[]string{"managementState forced to Managed"},
+	)
+
+	configEvents := configRecorder.Events()
+	if len(configEvents) != 1 {
+		t.Fatalf("config recorder saw %d events, want 1", len(configEvents))
+	}
+	if configEvents[0].Reason != "PlacementConfigClamped" {
+		t.Errorf("config recorder event reason = %q, want PlacementConfigClamped", configEvents[0].Reason)
+	}
+	// (the anchor namespace is a property of the real recorders built in
+	// the starter; see TestNewEventRecordersDualModeRouteBySide)
+	if got := len(deployRecorder.Events()); got != 0 {
+		t.Errorf("deployment recorder saw %d clamp events, want 0", got)
 	}
 }
