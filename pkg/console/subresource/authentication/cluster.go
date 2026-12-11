@@ -10,7 +10,7 @@ import (
 )
 
 func GetOIDCOCLoginCommand(authConfig *configv1.Authentication, apiServerURL string) string {
-	provider, clientConfig := GetOIDCClientConfig(authConfig, api.TargetNamespace, api.CLIOIDCClientComponentName)
+	provider, clientConfig := GetOIDCClientConfig(authConfig, api.ConfigClusterConsoleNamespace, api.CLIOIDCClientComponentName)
 	if provider == nil || clientConfig == nil || provider.Issuer.URL == "" {
 		return ""
 	}

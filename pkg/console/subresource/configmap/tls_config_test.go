@@ -66,6 +66,8 @@ func TestTLSConfigInjection(t *testing.T) {
 				tt.tlsMinVersion,
 				tt.tlsCiphers,
 				tt.tlsGroups,
+				nil,              // placement - default (non-placement) behavior
+				&corev1.Secret{}, // operand OAuth client secret exists
 			)
 
 			if err != nil {

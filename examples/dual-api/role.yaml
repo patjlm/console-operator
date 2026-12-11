@@ -1,12 +1,35 @@
 # Example RBAC for dual-API mode.
 #
 # Namespaced Role for the DEPLOYMENT cluster: everything the operator needs
-# to apply and observe the console operand in openshift-console. Routes are
-# read-only: the route and health-check controllers are disabled in dual
-# mode and the deployment cluster's deployer owns Routes, but the console
-# operator, OAuthClients and CLI-downloads controllers still watch Routes
-# for hostname discovery, and a controller whose informer cannot sync exits
-# the process after its cache-sync timeout.
+# to apply and observe the console operand in the operand namespace
+# (openshift-console by default; set --operand-namespace / OPERAND_NAMESPACE
+# to change it, and set this Role's namespace to match).
+#
+# The operator's deployment-side informers in dual mode are standard
+# namespace-scoped informers for every non-secret kind; only the SECRET
+# informers are name-scoped (one informer per fixed name; see
+# pkg/console/starter/namescoped.go), and this Role follows that shape:
+#
+#   - Secret get/list/watch are name-scoped through resourceNames: the
+#     Secret informers' field-selected (metadata.name=...) list/watch
+#     requests authorize against those rules when the cluster runs the
+#     AuthorizeWithSelectors feature (beta in kubernetes 1.34; validated
+#     there). On a cluster without it, grant Secret list/watch unscoped
+#     instead.
+#   - create cannot be name-restricted (the object name is not in the
+#     request URL), so it stays unscoped; update/patch/delete for the
+#     operator-managed kinds are name-scoped where the object set is fixed.
+#   - Every other kind's list/watch is namespace-wide, and ConfigMaps and
+#     events stay wide in all verbs: the OIDC provider CA and custom-logo
+#     copies land in the operand namespace under guest-chosen names, and
+#     event names are generated.
+#
+# Routes are read-only here: in plain dual mode the deployer of the
+# deployment cluster owns Routes and the operator only watches them for
+# hostname discovery — a controller whose informer cannot sync exits the
+# process after its cache-sync timeout. Control-plane placement mode needs
+# Route writes for its route controller; that variant lives in
+# examples/placement/role.yaml.
 #
 # Not part of the CVO payload. The config cluster needs the existing payload
 # ClusterRoles bound to the --config-kubeconfig identity (they already
@@ -22,14 +45,11 @@ metadata:
   name: console-operator-operand
   namespace: openshift-console
 rules:
+# wide: guest-chosen names (OIDC provider CA, custom-logo copies)
 - apiGroups:
   - ""
   resources:
-  - services
   - configmaps
-  - secrets
-  - serviceaccounts
-  - events
   verbs:
   - get
   - list
@@ -38,6 +58,76 @@ rules:
   - update
   - delete
   - patch
+# wide: generated names
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resources:
+  # the operand OAuth client secret, the session secret, and the FIXED
+  # names of the guest custom-certificate carries, watched by the
+  # dual-mode Secret informers unconditionally (staged and effective,
+  # console and downloads; carried only in placement mode — see
+  # pkg/console/starter/namescoped.go)
+  - secrets
+  resourceNames:
+  - console-oauth-config
+  - session-secret
+  - console-custom-serving-cert
+  - console-custom-serving-cert-staged
+  - downloads-custom-serving-cert
+  - downloads-custom-serving-cert-staged
+  verbs:
+  - get
+  - list
+  - watch
+  - update
+  - patch
+  - delete
+# the service-CA-signed serving cert: read-only for the operator (the
+# service CA signs and rotates it out-of-band; no code path writes it)
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  resourceNames:
+  - console-serving-cert
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - services
+  resourceNames:
+  - console
+  - downloads
+  - console-redirect
+  verbs:
+  - update
+  - patch
+  - delete
 - apiGroups:
   - apps
   resources:
@@ -47,17 +137,17 @@ rules:
   - list
   - watch
   - create
-  - update
-  - delete
-  - patch
 - apiGroups:
-  - route.openshift.io
+  - apps
   resources:
-  - routes
+  - deployments
+  resourceNames:
+  - console
+  - downloads
   verbs:
-  - get
-  - list
-  - watch
+  - update
+  - patch
+  - delete
 - apiGroups:
   - policy
   resources:
@@ -67,6 +157,47 @@ rules:
   - list
   - watch
   - create
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  resourceNames:
+  - console
+  - downloads
+  verbs:
   - update
-  - delete
   - patch
+  - delete
+# ServiceAccount writes: the operand ServiceAccount controllers still run
+# in plain dual mode (they are skipped in placement mode; see
+# examples/placement/role.yaml)
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  resourceNames:
+  - console
+  - downloads
+  verbs:
+  - update
+  - patch
+  - delete
+# Routes: read-only, namespace-wide (the standard operand informers list
+# the whole namespace; the hostname discovery looks up four fixed names)
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  verbs:
+  - get
+  - list
+  - watch

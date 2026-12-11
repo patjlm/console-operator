@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	coreinformersv1 "k8s.io/client-go/informers/core/v1"
 	coreclientv1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/klog/v2"
@@ -21,7 +22,9 @@ import (
 	"github.com/openshift/console-operator/bindata"
 	"github.com/openshift/console-operator/pkg/api"
 	"github.com/openshift/console-operator/pkg/console/controllers/util"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/status"
+	deploymentsub "github.com/openshift/console-operator/pkg/console/subresource/deployment"
 	routesub "github.com/openshift/console-operator/pkg/console/subresource/route"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
@@ -29,6 +32,12 @@ import (
 	"github.com/openshift/library-go/pkg/operator/resource/resourceread"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
 )
+
+// servingCertSecretNameAnnotation is the service-CA serving-cert request
+// annotation; the "-"-suffixed form removes it. Removing the plain key from
+// the map never takes effect through EnsureObjectMeta's merge-on-update,
+// while the "-"" suffix key is honored on both create and update.
+const servingCertSecretNameAnnotation = "service.beta.openshift.io/serving-cert-secret-name"
 
 // ctrl just needs the clients so it can make requests
 // the informers will automatically notify it of changes
@@ -42,6 +51,9 @@ type ServiceSyncController struct {
 	ingressConfigLister        configlistersv1.IngressLister
 	infrastructureConfigLister configlistersv1.InfrastructureLister
 	clusterVersionLister       configlistersv1.ClusterVersionLister
+
+	// placement mode (nil leaves the default behavior unchanged)
+	placement *placement.Options
 }
 
 // factory func needs clients and informers
@@ -57,6 +69,8 @@ func NewServiceSyncController(
 	// informers
 	operatorConfigInformer operatorinformersv1.ConsoleInformer,
 	serviceInformer coreinformersv1.ServiceInformer,
+	// placement mode (nil leaves the default behavior unchanged)
+	placementOpts *placement.Options,
 	// events
 	recorder events.Recorder,
 ) factory.Controller {
@@ -69,6 +83,8 @@ func NewServiceSyncController(
 		serviceClient:              corev1Client,
 		infrastructureConfigLister: configInformer.Config().V1().Infrastructures().Lister(),
 		clusterVersionLister:       configInformer.Config().V1().ClusterVersions().Lister(),
+
+		placement: placementOpts,
 	}
 
 	configV1Informers := configInformer.Config().V1()
@@ -114,6 +130,9 @@ func (c *ServiceSyncController) Sync(ctx context.Context, controllerContext fact
 	if err != nil {
 		return statusHandler.FlushAndReturn(ctx, err)
 	}
+	// placement mode: componentRoutes stripped, so no custom-hostname
+	// console-redirect service is derived from guest configuration
+	ingressConfig, _ = placement.ClampIngress(ingressConfig, c.placement)
 	infrastructureConfig, err := c.infrastructureConfigLister.Get(api.ConfigResourceName)
 	if err != nil {
 		return statusHandler.FlushAndReturn(ctx, err)
@@ -170,7 +189,7 @@ func (c *ServiceSyncController) SyncRedirectService(ctx context.Context, routeCo
 }
 
 func (c *ServiceSyncController) removeService(ctx context.Context, serviceName string) error {
-	err := c.serviceClient.Services(api.OpenShiftConsoleNamespace).Delete(ctx, serviceName, metav1.DeleteOptions{})
+	err := c.serviceClient.Services(api.OperandNamespace()).Delete(ctx, serviceName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -179,17 +198,64 @@ func (c *ServiceSyncController) removeService(ctx context.Context, serviceName s
 
 func (c *ServiceSyncController) getDefaultService(ingressDisabled bool) *corev1.Service {
 	var service *corev1.Service
+	if placement.Enabled(c.placement) {
+		// Third branch: in placement mode the platform router dials the
+		// Service's ClusterIP:8443 directly, so the service port must equal
+		// the target port (upstream's 443->8443 mapping would leave nothing
+		// listening on ClusterIP:8443) and no service-CA-signed serving
+		// cert is ever requested (TLS terminates at the bridge pod from a
+		// provided secret). The downloads pod is the exception: it listens
+		// on plain HTTP :8080 by itself and only the oauth-proxy TLS
+		// sidecar (OAUTH_PROXY_IMAGE) serves :8443 — the Service targets
+		// whichever port is actually listening.
+		port := int32(api.ConsoleContainerTargetPort)
+		portName := "https"
+		if c.serviceName == api.DownloadsResourceName && !deploymentsub.HasDownloadsTLSProxy() {
+			port = int32(api.DownloadsPort)
+			portName = api.DownloadsPortName
+		}
+		service = resourceread.ReadServiceV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/services/%s-service.yaml", c.serviceName)))
+		service.Spec.Type = corev1.ServiceTypeClusterIP
+		service.Spec.Ports = []corev1.ServicePort{
+			{
+				Name:       portName,
+				Protocol:   corev1.ProtocolTCP,
+				Port:       port,
+				TargetPort: intstr.FromInt32(port),
+			},
+		}
+		if service.Annotations == nil {
+			service.Annotations = map[string]string{}
+		}
+		// don't request a service-CA-signed cert: on a non-OpenShift
+		// management cluster the annotation is inert; on an OpenShift one
+		// it would mint a useless (and wrong-cluster) cert. The "-"-suffixed
+		// key is honored on both create and update; deleting the plain key
+		// is not (EnsureObjectMeta merges annotations).
+		delete(service.Annotations, servingCertSecretNameAnnotation)
+		service.Annotations[servingCertSecretNameAnnotation+"-"] = ""
+		// the manifest carries the default operand namespace; follow the
+		// parameterized one
+		service.Namespace = api.OperandNamespace()
+		return service
+	}
 	if !ingressDisabled {
 		service = resourceread.ReadServiceV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/services/%s-service.yaml", c.serviceName)))
 	} else {
 		service = resourceread.ReadServiceV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/services/%s-nodeport-service.yaml", c.serviceName)))
 	}
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	service.Namespace = api.OperandNamespace()
 
 	return service
 }
 
 func (c *ServiceSyncController) getRedirectService() *corev1.Service {
 	service := resourceread.ReadServiceV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/services/%s-redirect-service.yaml", c.serviceName)))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	service.Namespace = api.OperandNamespace()
 
 	return service
 }

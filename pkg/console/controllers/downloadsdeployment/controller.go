@@ -19,12 +19,15 @@ import (
 	operatorinformerv1 "github.com/openshift/client-go/operator/informers/externalversions/operator/v1"
 	operatorlistersv1 "github.com/openshift/client-go/operator/listers/operator/v1"
 	"github.com/openshift/console-operator/pkg/api"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/status"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/library-go/pkg/operator/resource/resourceapply"
 	"github.com/openshift/library-go/pkg/operator/resource/resourcemerge"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
+	coreinformersv1 "k8s.io/client-go/informers/core/v1"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 
 	"github.com/openshift/console-operator/pkg/console/controllers/util"
 	deploymentsub "github.com/openshift/console-operator/pkg/console/subresource/deployment"
@@ -37,6 +40,12 @@ type DownloadsDeploymentSyncController struct {
 	infrastructureLister  configlistersv1.InfrastructureLister
 	// core kube
 	deploymentClient appsclientv1.DeploymentsGetter
+	// placement mode (nil leaves the default behavior unchanged)
+	placement        *placement.Options
+	schedulingLister corev1listers.ConfigMapLister
+	// operand-namespace secret lister (placement mode): the carried guest
+	// custom-certificate secret, read fail-soft
+	operandSecretsLister corev1listers.SecretLister
 }
 
 func NewDownloadsDeploymentSyncController(
@@ -48,6 +57,13 @@ func NewDownloadsDeploymentSyncController(
 	// core kube
 	deploymentClient appsclientv1.DeploymentsGetter,
 	deploymentInformer appsinformersv1.DeploymentInformer,
+	// placement mode: scheduling template ConfigMap (operand namespace)
+	placementOpts *placement.Options,
+	configMapInformer coreinformersv1.ConfigMapInformer,
+	// operand-namespace secrets (placement mode: the guest custom-cert
+	// carry; watched by name so a landing or renewed certificate re-emits
+	// the deployment)
+	operandSecretsInformer coreinformersv1.SecretInformer,
 	// events
 	recorder events.Recorder,
 ) factory.Controller {
@@ -60,12 +76,16 @@ func NewDownloadsDeploymentSyncController(
 		infrastructureLister:  configInformer.Config().V1().Infrastructures().Lister(),
 		// clients
 		deploymentClient: deploymentClient,
+
+		placement:            placementOpts,
+		schedulingLister:     configMapInformer.Lister(),
+		operandSecretsLister: operandSecretsInformer.Lister(),
 	}
 
 	configNameFilter := util.IncludeNamesFilter(api.ConfigResourceName)
 	downloadsNameFilter := util.IncludeNamesFilter(api.OpenShiftConsoleDownloadsDeploymentName)
 
-	return factory.New().
+	factoryBuilder := factory.New().
 		WithFilteredEventsInformers( // infrastructure configs
 			configNameFilter,
 			operatorConfigInformer.Informer(),
@@ -73,7 +93,20 @@ func NewDownloadsDeploymentSyncController(
 		).WithFilteredEventsInformers( // downloads deployment
 		downloadsNameFilter,
 		deploymentInformer.Informer(),
-	).ResyncEvery(time.Minute).WithSync(ctrl.Sync).
+	)
+	if placement.Enabled(placementOpts) {
+		factoryBuilder = factoryBuilder.WithFilteredEventsInformers(
+			util.IncludeNamesFilter(placement.SchedulingConfigMapName),
+			configMapInformer.Informer(),
+		).WithFilteredEventsInformers(
+			// the carried guest custom-certificate secret: its arrival or
+			// renewal flips the effective downloads certificate (and the
+			// custom-hostname retraction)
+			util.IncludeNamesFilter(placement.CustomCertSecretName, placement.DownloadsCustomCertSecretName),
+			operandSecretsInformer.Informer(),
+		)
+	}
+	return factoryBuilder.ResyncEvery(time.Minute).WithSync(ctrl.Sync).
 		ToController("ConsoleDownloadsDeploymentSyncController", recorder.WithComponentSuffix("console-downloads-deployment-controller"))
 }
 
@@ -116,7 +149,16 @@ func (c *DownloadsDeploymentSyncController) Sync(ctx context.Context, controller
 
 func (c *DownloadsDeploymentSyncController) SyncDownloadsDeployment(ctx context.Context, operatorConfigCopy *operatorv1.Console, infrastructureConfig *configv1.Infrastructure, controllerContext factory.SyncContext) (*appsv1.Deployment, bool, error) {
 
-	requiredDownloadsDeployment := deploymentsub.DefaultDownloadsDeployment(operatorConfigCopy, infrastructureConfig)
+	scheduling, err := c.getPlacementScheduling()
+	if err != nil {
+		return nil, false, err
+	}
+	// the carried guest downloads custom-certificate secret, read
+	// fail-soft: absent (the guest has not created the source secret, or
+	// the carry has not landed) means the platform downloads certificate
+	// stays in effect
+	downloadsCertSecret, _ := c.operandSecretsLister.Secrets(api.OperandNamespace()).Get(placement.DownloadsCustomCertSecretName)
+	requiredDownloadsDeployment := deploymentsub.DefaultDownloadsDeployment(operatorConfigCopy, infrastructureConfig, c.placement, scheduling, downloadsCertSecret)
 
 	var actualDeployment *appsv1.Deployment
 	var deploymentChanged bool
@@ -134,9 +176,37 @@ func (c *DownloadsDeploymentSyncController) SyncDownloadsDeployment(ctx context.
 }
 
 func (c *DownloadsDeploymentSyncController) removeDownloadsDeployment(ctx context.Context) error {
-	err := c.deploymentClient.Deployments(api.OpenShiftConsoleNamespace).Delete(ctx, api.OpenShiftConsoleDownloadsDeploymentName, metav1.DeleteOptions{})
+	err := c.deploymentClient.Deployments(api.OperandNamespace()).Delete(ctx, api.OpenShiftConsoleDownloadsDeploymentName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	return err
+}
+
+// getPlacementScheduling reads the scheduling/sidecar template ConfigMap
+// from the operand (HCP) namespace; a missing ConfigMap yields nil and the
+// placement defaults apply.
+func (c *DownloadsDeploymentSyncController) getPlacementScheduling() (*placement.Scheduling, error) {
+	if !placement.Enabled(c.placement) {
+		return nil, nil
+	}
+	cm, err := c.schedulingLister.ConfigMaps(api.OperandNamespace()).Get(placement.SchedulingConfigMapName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// the konnectivity sidecar is mandatory in placement mode: a
+			// missing template degrades the sync instead of silently
+			// emitting a bridge whose service proxies dial the management
+			// cluster's DNS
+			return nil, placement.KonnectivityRequired(placement.SchedulingConfigMapName, api.OperandNamespace())
+		}
+		return nil, err
+	}
+	scheduling, err := placement.ParseScheduling(cm)
+	if err != nil {
+		return nil, err
+	}
+	if scheduling == nil {
+		return nil, placement.KonnectivityRequired(placement.SchedulingConfigMapName, api.OperandNamespace())
+	}
+	return scheduling, nil
 }

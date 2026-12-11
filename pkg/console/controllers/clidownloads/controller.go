@@ -40,6 +40,7 @@ import (
 	// operator
 	"github.com/openshift/console-operator/pkg/api"
 	controllersutil "github.com/openshift/console-operator/pkg/console/controllers/util"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/status"
 	routesub "github.com/openshift/console-operator/pkg/console/subresource/route"
 	"github.com/openshift/console-operator/pkg/console/subresource/util"
@@ -54,6 +55,9 @@ type CLIDownloadsSyncController struct {
 	infrastructureConfigLister configlistersv1.InfrastructureLister
 	clusterVersionLister       configlistersv1.ClusterVersionLister
 	operatorConfigLister       operatorv1listers.ConsoleLister
+
+	// placement mode (nil leaves the default behavior unchanged)
+	placement *placement.Options
 }
 
 func NewCLIDownloadsSyncController(
@@ -67,6 +71,8 @@ func NewCLIDownloadsSyncController(
 	configInformer configinformer.SharedInformerFactory,
 	consoleCLIDownloadsInformers consoleinformersv1.ConsoleCLIDownloadInformer,
 	routeInformer routesinformersv1.RouteInformer,
+	// placement mode (nil leaves the default behavior unchanged)
+	placementOpts *placement.Options,
 	// events
 	recorder events.Recorder,
 ) factory.Controller {
@@ -80,6 +86,8 @@ func NewCLIDownloadsSyncController(
 		infrastructureConfigLister: configInformer.Config().V1().Infrastructures().Lister(),
 		clusterVersionLister:       configInformer.Config().V1().ClusterVersions().Lister(),
 		operatorConfigLister:       operatorConfigInformer.Lister(),
+
+		placement: placementOpts,
 	}
 
 	configV1Informers := configInformer.Config().V1()
@@ -124,6 +132,17 @@ func (c *CLIDownloadsSyncController) Sync(ctx context.Context, controllerContext
 		downloadsURI *url.URL
 		downloadsErr error
 	)
+	if placement.Enabled(c.placement) && len(operatorConfig.Spec.Ingress.ClientDownloadsURL) == 0 {
+		// placement mode without a downloads URL: nothing can derive the
+		// downloads URL (the default Route is CPO's and the flag is unset),
+		// so no ConsoleCLIDownload CR is written — and a leftover from a
+		// run with one (a stale CR pointing at a URL nothing serves) is
+		// removed, like the Removed state removes it
+		klog.V(4).Infoln("placement mode without a downloads URL: removing ConsoleCliDownloads custom resources")
+		removeErr := c.removeCLIDownloads(ctx)
+		statusHandler.AddCondition(status.HandleDegraded("OCDownloadsSync", "FailedRemove", removeErr))
+		return statusHandler.FlushAndReturn(ctx, removeErr)
+	}
 	if len(operatorConfig.Spec.Ingress.ClientDownloadsURL) == 0 {
 		infrastructureConfig, err := c.infrastructureConfigLister.Get(api.ConfigResourceName)
 		if err != nil {
@@ -149,7 +168,7 @@ func (c *CLIDownloadsSyncController) Sync(ctx context.Context, controllerContext
 			activeRouteName = api.OpenshiftDownloadsCustomRouteName
 		}
 
-		downloadsRoute, downloadsRouteErr := c.routeLister.Routes(api.TargetNamespace).Get(activeRouteName)
+		downloadsRoute, downloadsRouteErr := c.routeLister.Routes(api.OperandNamespace()).Get(activeRouteName)
 		if downloadsRouteErr != nil {
 			return downloadsRouteErr
 		}

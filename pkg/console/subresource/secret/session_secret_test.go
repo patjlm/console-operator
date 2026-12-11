@@ -157,3 +157,63 @@ func TestResetSessionSecretKeysIfNeeded_KeysAreUnique(t *testing.T) {
 		t.Error("two generated authentication keys should not be identical")
 	}
 }
+
+func TestSeedPreviousSessionKeys_SeedsFromCurrentWhenAbsent(t *testing.T) {
+	secret := &corev1.Secret{
+		Data: map[string][]byte{
+			"sessionEncryptionKey":     validEncryptionKey(),
+			"sessionAuthenticationKey": validAuthenticationKey(),
+		},
+	}
+
+	changed := SeedPreviousSessionKeys(secret)
+
+	if !changed {
+		t.Error("expected changed=true when previous keys are absent")
+	}
+	if string(secret.Data["previousSessionEncryptionKey"]) != string(secret.Data["sessionEncryptionKey"]) {
+		t.Error("previousSessionEncryptionKey should be seeded from the current key")
+	}
+	if string(secret.Data["previousSessionAuthenticationKey"]) != string(secret.Data["sessionAuthenticationKey"]) {
+		t.Error("previousSessionAuthenticationKey should be seeded from the current key")
+	}
+
+	// idempotent: a second seeding changes nothing
+	if SeedPreviousSessionKeys(secret) {
+		t.Error("expected changed=false when previous keys are already present")
+	}
+}
+
+func TestSeedPreviousSessionKeys_PreservesExistingPreviousKeys(t *testing.T) {
+	prevEnc := validEncryptionKey()
+	prevAuth := validAuthenticationKey()
+	secret := &corev1.Secret{
+		Data: map[string][]byte{
+			"sessionEncryptionKey":             validEncryptionKey(),
+			"sessionAuthenticationKey":         validAuthenticationKey(),
+			"previousSessionEncryptionKey":     prevEnc,
+			"previousSessionAuthenticationKey": prevAuth,
+		},
+	}
+
+	if SeedPreviousSessionKeys(secret) {
+		t.Error("expected changed=false when previous keys are already present")
+	}
+	if string(secret.Data["previousSessionEncryptionKey"]) != string(prevEnc) {
+		t.Error("existing previousSessionEncryptionKey must not be overwritten")
+	}
+	if string(secret.Data["previousSessionAuthenticationKey"]) != string(prevAuth) {
+		t.Error("existing previousSessionAuthenticationKey must not be overwritten")
+	}
+}
+
+func TestSeedPreviousSessionKeys_NilData(t *testing.T) {
+	secret := &corev1.Secret{Data: nil}
+
+	if SeedPreviousSessionKeys(secret) {
+		t.Error("expected changed=false with no current keys to seed from")
+	}
+	if secret.Data == nil {
+		t.Fatal("Data map should be initialized")
+	}
+}

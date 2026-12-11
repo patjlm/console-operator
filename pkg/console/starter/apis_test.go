@@ -151,3 +151,25 @@ func TestResolveAPIsSameKubeconfigFileStaysSingleMode(t *testing.T) {
 		t.Error("unset flags must pass the controllerContext config pointers to both sides")
 	}
 }
+
+func TestResolveOperandNamespace(t *testing.T) {
+	testCases := []struct {
+		name     string
+		flag     string
+		env      string
+		expected string
+	}{
+		{name: "flag unset, env unset: constant default", flag: "", env: "", expected: ""},
+		{name: "flag unset, env set: env wins", flag: "", env: "clusters-from-env", expected: "clusters-from-env"},
+		{name: "flag set, env unset: flag wins", flag: "clusters-from-flag", env: "", expected: "clusters-from-flag"},
+		{name: "flag set, env set: flag wins", flag: "clusters-from-flag", env: "clusters-from-env", expected: "clusters-from-flag"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OPERAND_NAMESPACE", tc.env)
+			if got := resolveOperandNamespace(tc.flag); got != tc.expected {
+				t.Errorf("resolveOperandNamespace(%q) = %q, want %q", tc.flag, got, tc.expected)
+			}
+		})
+	}
+}

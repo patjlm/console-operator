@@ -24,6 +24,7 @@ import (
 	operatorv1informers "github.com/openshift/client-go/operator/informers/externalversions/operator/v1"
 	operatorv1listers "github.com/openshift/client-go/operator/listers/operator/v1"
 	"github.com/openshift/console-operator/pkg/api"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/status"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
@@ -64,6 +65,9 @@ type oidcSetupController struct {
 
 	externalOIDCFeatureEnabled bool
 
+	// placement mode (nil or Mode==cluster keeps the default behavior)
+	placement *placement.Options
+
 	authStatusHandler *status.AuthStatusHandler
 }
 
@@ -78,6 +82,8 @@ func NewOIDCSetupController(
 	targetNSConfigMapInformer corev1informers.ConfigMapInformer,
 	targetNSDeploymentsInformer appsv1informers.DeploymentInformer,
 	externalOIDCFeatureEnabled bool,
+	// placement mode (nil leaves the default behavior unchanged)
+	placementOpts *placement.Options,
 	recorder events.Recorder,
 ) factory.Controller {
 	c := &oidcSetupController{
@@ -93,7 +99,9 @@ func NewOIDCSetupController(
 
 		externalOIDCFeatureEnabled: externalOIDCFeatureEnabled,
 
-		authStatusHandler: status.NewAuthStatusHandler(authenticationClient, api.OpenShiftConsoleName, api.TargetNamespace, api.OpenShiftConsoleOperator),
+		placement: placementOpts,
+
+		authStatusHandler: status.NewAuthStatusHandler(authenticationClient, api.OpenShiftConsoleName, api.ConfigClusterConsoleNamespace, api.OpenShiftConsoleOperator),
 	}
 	return factory.New().
 		WithSync(c.sync).
@@ -132,7 +140,7 @@ func (c *oidcSetupController) sync(ctx context.Context, syncCtx factory.SyncCont
 		return err
 	}
 
-	operatorConfig, err := c.consoleOperatorLister.Get("cluster")
+	operatorConfig, err := c.consoleOperatorLister.Get(api.ConfigResourceName)
 	if err != nil {
 		return err
 	}
@@ -206,8 +214,36 @@ func oidcOwnerRefs(operatorConfig *operatorv1.Console, existingTarget *corev1.Co
 	return removalRefs
 }
 
+// syncProviderCAConfigMap copies the provider's CA bundle (the
+// ca-bundle.crt key) from the guest's openshift-config namespace into the
+// operand namespace: under the guest-chosen source name in cluster mode
+// (upstream behavior), under the fixed console-oidc-provider-ca in
+// placement mode (see placement.ProviderCACopyName — a guest-chosen name
+// is never an object name in the shared operand (HCP) namespace). A plain
+// upstream apply: the copy is created or updated unconditionally, and
+// removed when the source ConfigMap or its CA bundle key goes away (the
+// resourceapply.SyncPartialConfigMap contract).
+func (c *oidcSetupController) syncProviderCAConfigMap(ctx context.Context, operatorConfig *operatorv1.Console, recorder events.Recorder, caCM *corev1.ConfigMap) error {
+	targetName := placement.ProviderCACopyName(caCM.Name, c.placement)
+	// the target may already exist with owner references from a previous
+	// single-API deployment on this cluster
+	existingTarget, _ := c.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(targetName)
+
+	_, _, err := resourceapply.SyncPartialConfigMap(ctx,
+		c.configMapClient,
+		recorder,
+		caCM.Namespace, caCM.Name,
+		api.OperandNamespace(), targetName,
+		sets.New[string]("ca-bundle.crt"),
+		oidcOwnerRefs(operatorConfig, existingTarget))
+	if err != nil {
+		return fmt.Errorf("failed to sync the provider's CA configMap: %w", err)
+	}
+	return nil
+}
+
 func (c *oidcSetupController) syncAuthTypeOIDC(ctx context.Context, authnConfig *configv1.Authentication, operatorConfig *operatorv1.Console, recorder events.Recorder) error {
-	oidcProvider, clientConfig := authnsub.GetOIDCClientConfig(authnConfig, api.TargetNamespace, api.OpenShiftConsoleName)
+	oidcProvider, clientConfig := authnsub.GetOIDCClientConfig(authnConfig, api.ConfigClusterConsoleNamespace, api.OpenShiftConsoleName)
 	if clientConfig == nil {
 		c.authStatusHandler.WithCurrentOIDCClient("")
 		c.authStatusHandler.Unavailable("OIDCClientConfig", "no OIDC client found")
@@ -224,7 +260,7 @@ func (c *oidcSetupController) syncAuthTypeOIDC(ctx context.Context, authnConfig 
 		return nil
 	}
 
-	clientSecret, err := c.targetNSSecretsLister.Secrets(api.TargetNamespace).Get("console-oauth-config")
+	clientSecret, err := c.targetNSSecretsLister.Secrets(api.OperandNamespace()).Get("console-oauth-config")
 	if err != nil {
 		c.authStatusHandler.Degraded("OIDCClientSecretGet", err.Error())
 		return err
@@ -236,19 +272,8 @@ func (c *oidcSetupController) syncAuthTypeOIDC(ctx context.Context, authnConfig 
 			return fmt.Errorf("failed to get the CA configMap %q configured for the OIDC provider %q: %w", caCMName, oidcProvider.Name, err)
 		}
 
-		// the target may already exist with owner references from a previous
-		// single-API deployment on this cluster
-		existingTarget, _ := c.targetNSConfigMapLister.ConfigMaps(api.TargetNamespace).Get(caCM.Name)
-
-		_, _, err = resourceapply.SyncPartialConfigMap(ctx,
-			c.configMapClient,
-			recorder,
-			caCM.Namespace, caCM.Name,
-			api.TargetNamespace, caCM.Name,
-			sets.New[string]("ca-bundle.crt"),
-			oidcOwnerRefs(operatorConfig, existingTarget))
-		if err != nil {
-			return fmt.Errorf("failed to sync the provider's CA configMap: %w", err)
+		if err := c.syncProviderCAConfigMap(ctx, operatorConfig, recorder, caCM); err != nil {
+			return err
 		}
 	}
 
@@ -270,7 +295,7 @@ func (c *oidcSetupController) syncAuthTypeOIDC(ctx context.Context, authnConfig 
 // and also whether the resource versions for the oauth secret and server CA trust configmap match
 // the deployment.
 func (c *oidcSetupController) checkClientConfigStatus(authnConfig *configv1.Authentication, clientSecret *corev1.Secret) (bool, string, error) {
-	depl, err := c.targetNSDeploymentsLister.Deployments(api.OpenShiftConsoleNamespace).Get(api.OpenShiftConsoleDeploymentName)
+	depl, err := c.targetNSDeploymentsLister.Deployments(api.OperandNamespace()).Get(api.OpenShiftConsoleDeploymentName)
 	if err != nil {
 		return false, "", err
 	}
@@ -290,7 +315,10 @@ func (c *oidcSetupController) checkClientConfigStatus(authnConfig *configv1.Auth
 			return deplAvailableUpdated, "", nil
 		}
 
-		serverCAConfig, err := c.targetNSConfigMapLister.ConfigMaps(api.OpenShiftConsoleNamespace).Get(serverCAConfigName)
+		// placement mode reads the copy under its fixed operand name (the
+		// oidcsetup controller copies the guest CA there); cluster mode
+		// keeps the source name as the operand name
+		serverCAConfig, err := c.targetNSConfigMapLister.ConfigMaps(api.OperandNamespace()).Get(placement.ProviderCACopyName(serverCAConfigName, c.placement))
 		if err != nil {
 			return false, "", err
 		}
@@ -307,10 +335,17 @@ func (c *oidcSetupController) checkClientConfigStatus(authnConfig *configv1.Auth
 // determining the operator's management state
 // TODO: extract this logic to where it can be used for all controllers
 func (c *oidcSetupController) handleManaged() (bool, error) {
-	operatorSpec, _, _, err := c.operatorClient.GetOperatorState()
+	// read through the console operator lister (not the generic operator
+	// client) so the placement-mode sanitizing wrapper is honored: the guest
+	// Console CR's managementState must not disable the OIDC status
+	// registration (the Authentication CRD's CEL rule requires the
+	// status.oidcClients entry before the spec one, so skipping this
+	// controller would wedge the whole OIDC client registration)
+	operatorConfig, err := c.consoleOperatorLister.Get(api.ConfigResourceName)
 	if err != nil {
 		return false, fmt.Errorf("failed to retrieve operator config: %w", err)
 	}
+	operatorSpec := &operatorConfig.Spec
 
 	switch managementState := operatorSpec.ManagementState; managementState {
 	case operatorv1.Managed:

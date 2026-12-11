@@ -46,7 +46,7 @@ func LabelsForDownloads() map[string]string {
 func SharedMeta() metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Name:        api.OpenShiftConsoleName,
-		Namespace:   api.OpenShiftConsoleNamespace,
+		Namespace:   api.OperandNamespace(),
 		Labels:      SharedLabels(),
 		Annotations: map[string]string{},
 	}

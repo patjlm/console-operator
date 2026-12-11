@@ -198,7 +198,7 @@ func (c *RouteSyncController) Sync(ctx context.Context, controllerContext factor
 }
 
 func (c *RouteSyncController) removeRoute(ctx context.Context, routeName string) error {
-	err := c.routeClient.Routes(api.OpenShiftConsoleNamespace).Delete(ctx, routeName, metav1.DeleteOptions{})
+	err := c.routeClient.Routes(api.OperandNamespace()).Delete(ctx, routeName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -384,7 +384,7 @@ func (c *RouteSyncController) getAdditionalRouteTLS(spec configv1.ComponentRoute
 }
 
 func (c *RouteSyncController) cleanupOrphanedAdditionalRoutes(ctx context.Context, desired sets.String) error {
-	existing, err := c.routeLister.Routes(api.OpenShiftConsoleNamespace).List(labels.SelectorFromSet(labels.Set{
+	existing, err := c.routeLister.Routes(api.OperandNamespace()).List(labels.SelectorFromSet(labels.Set{
 		routesub.AdditionalRouteLabel: "true",
 	}))
 	if err != nil {
@@ -398,7 +398,7 @@ func (c *RouteSyncController) cleanupOrphanedAdditionalRoutes(ctx context.Contex
 			continue
 		}
 		klog.V(2).Infof("deleting orphaned additional route %s", route.Name)
-		if err := c.routeClient.Routes(api.OpenShiftConsoleNamespace).Delete(ctx, route.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if err := c.routeClient.Routes(api.OperandNamespace()).Delete(ctx, route.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("failed to delete orphaned route %s: %w", route.Name, err)
 		}
 	}
@@ -412,8 +412,7 @@ Please remove that entry from console-operator config and instead configure ingr
 spec:
   componentRoutes:
   - name: console
-    namespace: openshift-console
-`
+` + fmt.Sprintf("    namespace: %s\n", api.OperandNamespace())
 	if len(operatorConfig.Spec.Route.Hostname) != 0 {
 		msg += fmt.Sprintf("    hostname: %s\n", operatorConfig.Spec.Route.Hostname)
 	}

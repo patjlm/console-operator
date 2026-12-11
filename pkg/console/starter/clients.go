@@ -10,6 +10,9 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
+	appsv1informers "k8s.io/client-go/informers/apps/v1"
+	corev1informers "k8s.io/client-go/informers/core/v1"
+	policyv1informers "k8s.io/client-go/informers/policy/v1"
 	"k8s.io/client-go/kubernetes"
 	policyv1client "k8s.io/client-go/kubernetes/typed/policy/v1"
 	"k8s.io/utils/clock"
@@ -17,7 +20,7 @@ import (
 	// openshift
 	operatorv1 "github.com/openshift/api/operator/v1"
 	"github.com/openshift/console-operator/pkg/api"
-
+	"github.com/openshift/console-operator/pkg/console/placement"
 	telemetry "github.com/openshift/console-operator/pkg/console/telemetry"
 	"github.com/openshift/library-go/pkg/operator/genericoperatorclient"
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
@@ -33,6 +36,7 @@ import (
 
 	routesclient "github.com/openshift/client-go/route/clientset/versioned"
 	routesinformers "github.com/openshift/client-go/route/informers/externalversions"
+	routeinformersv1 "github.com/openshift/client-go/route/informers/externalversions/route/v1"
 
 	consolev1client "github.com/openshift/client-go/console/clientset/versioned"
 	consoleinformers "github.com/openshift/client-go/console/informers/externalversions"
@@ -74,10 +78,24 @@ type operatorClients struct {
 
 	// deployment-side clients
 	routesClient routesclient.Interface
-	policyClient policyv1client.PolicyV1Interface
+	// routesJSONClient talks to the same deployment-side route API with
+	// JSON content negotiation: in placement mode the deployment cluster
+	// may serve Routes as a CRD (non-OpenShift management clusters), and
+	// CRD-backed endpoints cannot decode protobuf request bodies (the
+	// apiserver panics on them). Cluster mode's openshift-apiserver serves
+	// protobuf fine, so the shared proto client is unchanged there.
+	routesJSONClient routesclient.Interface
+	policyClient     policyv1client.PolicyV1Interface
 
 	// informer factories
-	// operand namespace (openshift-console): deployment side
+	// operand namespace: deployment side. In single mode the plain
+	// namespace-wide factory (upstream behavior), whose typed informers are
+	// the operand fields below; in dual mode the operand namespace is a
+	// foreign namespace (the HCP namespace in placement mode), so the typed
+	// fields below carry the dual-mode set (see namescoped.go: standard
+	// namespace-scoped informers plus the name-scoped Secret composite) and
+	// this field stays nil (nothing may consume it in dual mode). Access
+	// the typed fields, never the factory, in dual mode.
 	kubeInformersNamespaced informers.SharedInformerFactory
 	// openshift-config-managed, openshift-config,
 	// openshift-console-operator (telemetry-config) and
@@ -86,19 +104,34 @@ type operatorClients struct {
 	kubeInformersConfigNamespaced         informers.SharedInformerFactory
 	kubeInformersOperatorConfigNamespaced informers.SharedInformerFactory
 	kubeInformersMonitoringNamespaced     informers.SharedInformerFactory
-	routesInformersNamespaced             routesinformers.SharedInformerFactory
-	configInformers                       configinformers.SharedInformerFactory
-	operatorConfigInformers               operatorinformers.SharedInformerFactory
-	consoleInformers                      consoleinformers.SharedInformerFactory
-	apiextensionsInformers                apiextensionsinformers.SharedInformerFactory
-	dynamicInformers                      dynamicinformer.DynamicSharedInformerFactory
+
+	// deployment-side operand informers, valid in both modes (single mode:
+	// the namespace-wide factory's; dual mode: see namescoped.go)
+	operandSecrets         corev1informers.SecretInformer
+	operandConfigMaps      corev1informers.ConfigMapInformer
+	operandServices        corev1informers.ServiceInformer
+	operandDeployments     appsv1informers.DeploymentInformer
+	operandReplicaSets     appsv1informers.ReplicaSetInformer
+	operandPDBs            policyv1informers.PodDisruptionBudgetInformer
+	operandServiceAccounts corev1informers.ServiceAccountInformer // nil in placement mode
+	operandRoutes          routeinformersv1.RouteInformer
+	// startOperandInformers starts every operand informer exactly once.
+	startOperandInformers func(stopCh <-chan struct{})
+	// operandSyncerFactory presents the operand namespace to the resource
+	// syncer (dual mode only; nil otherwise).
+	operandSyncerFactory    informers.SharedInformerFactory
+	configInformers         configinformers.SharedInformerFactory
+	operatorConfigInformers operatorinformers.SharedInformerFactory
+	consoleInformers        consoleinformers.SharedInformerFactory
+	apiextensionsInformers  apiextensionsinformers.SharedInformerFactory
+	dynamicInformers        dynamicinformer.DynamicSharedInformerFactory
 }
 
 // buildClients constructs every client and informer factory for the two API
 // sides. In single mode (both flags unset or resolving to the same configs)
 // the kube clients alias one instance and every client is built from the
 // controllerContext configs, exactly as RunOperator did before the split.
-func buildClients(configAPI, deployAPI apiPair) (*operatorClients, error) {
+func buildClients(configAPI, deployAPI apiPair, placementOpts *placement.Options) (*operatorClients, error) {
 	dualMode := configAPI.json != deployAPI.json
 
 	// In single mode one shared clientset serves both names so the default
@@ -136,6 +169,11 @@ func buildClients(configAPI, deployAPI apiPair) (*operatorClients, error) {
 		return nil, err
 	}
 
+	routesJSONClient, err := routesclient.NewForConfig(deployAPI.json)
+	if err != nil {
+		return nil, err
+	}
+
 	oauthClient, err := authclient.NewForConfig(configAPI.proto)
 	if err != nil {
 		return nil, err
@@ -155,12 +193,6 @@ func buildClients(configAPI, deployAPI apiPair) (*operatorClients, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	kubeInformersNamespaced := informers.NewSharedInformerFactoryWithOptions(
-		deployKubeClient,
-		resync,
-		informers.WithNamespace(api.OpenShiftConsoleNamespace),
-	)
 
 	kubeInformersManagedNamespaced := informers.NewSharedInformerFactoryWithOptions(
 		configKubeClient,
@@ -197,12 +229,6 @@ func buildClients(configAPI, deployAPI apiPair) (*operatorClients, error) {
 		resync,
 	)
 
-	routesInformersNamespaced := routesinformers.NewSharedInformerFactoryWithOptions(
-		routesClient,
-		resync,
-		routesinformers.WithNamespace(api.TargetNamespace),
-	)
-
 	consoleInformers := consoleinformers.NewSharedInformerFactory(
 		consoleClient,
 		resync,
@@ -222,6 +248,71 @@ func buildClients(configAPI, deployAPI apiPair) (*operatorClients, error) {
 		return nil, err
 	}
 
+	// In single mode the operand informers come from one namespace-wide
+	// kube factory and one namespace-wide route factory (today's
+	// behavior). In dual mode the operand namespace is a foreign namespace
+	// — the HCP namespace in placement mode — and the informers come from
+	// newDualModeOperandInformers instead (see namescoped.go), so neither
+	// factory is even constructed: a factory that is never started would
+	// only be a dead allocation.
+	var (
+		kubeInformersNamespaced   informers.SharedInformerFactory
+		routesInformersNamespaced routesinformers.SharedInformerFactory
+	)
+	if !dualMode {
+		kubeInformersNamespaced = informers.NewSharedInformerFactoryWithOptions(
+			deployKubeClient,
+			resync,
+			informers.WithNamespace(api.OperandNamespace()),
+		)
+		routesInformersNamespaced = routesinformers.NewSharedInformerFactoryWithOptions(
+			routesClient,
+			resync,
+			routesinformers.WithNamespace(api.OperandNamespace()),
+		)
+	}
+
+	var (
+		operandSecrets         corev1informers.SecretInformer
+		operandConfigMaps      corev1informers.ConfigMapInformer
+		operandServices        corev1informers.ServiceInformer
+		operandDeployments     appsv1informers.DeploymentInformer
+		operandReplicaSets     appsv1informers.ReplicaSetInformer
+		operandPDBs            policyv1informers.PodDisruptionBudgetInformer
+		operandServiceAccounts corev1informers.ServiceAccountInformer
+		operandRoutes          routeinformersv1.RouteInformer
+		startOperandInformers  func(stopCh <-chan struct{})
+		syncerFactory          informers.SharedInformerFactory
+	)
+	if dualMode {
+		// the JSON route client: the deployment cluster may serve Routes as
+		// a CRD, which cannot decode protobuf request bodies
+		oi := newDualModeOperandInformers(deployKubeClient, routesJSONClient, placementOpts)
+		operandSecrets = oi.secrets
+		operandConfigMaps = oi.configMaps
+		operandServices = oi.services
+		operandDeployments = oi.deployments
+		operandReplicaSets = oi.replicaSets
+		operandPDBs = oi.pdbs
+		operandServiceAccounts = oi.serviceAccounts
+		operandRoutes = oi.routes
+		startOperandInformers = oi.start
+		syncerFactory = oi.syncerFactory
+	} else {
+		operandSecrets = kubeInformersNamespaced.Core().V1().Secrets()
+		operandConfigMaps = kubeInformersNamespaced.Core().V1().ConfigMaps()
+		operandServices = kubeInformersNamespaced.Core().V1().Services()
+		operandDeployments = kubeInformersNamespaced.Apps().V1().Deployments()
+		operandReplicaSets = kubeInformersNamespaced.Apps().V1().ReplicaSets()
+		operandPDBs = kubeInformersNamespaced.Policy().V1().PodDisruptionBudgets()
+		operandServiceAccounts = kubeInformersNamespaced.Core().V1().ServiceAccounts()
+		operandRoutes = routesInformersNamespaced.Route().V1().Routes()
+		startOperandInformers = func(stopCh <-chan struct{}) {
+			kubeInformersNamespaced.Start(stopCh)
+			routesInformersNamespaced.Start(stopCh)
+		}
+	}
+
 	return &operatorClients{
 		dualMode: dualMode,
 
@@ -236,15 +327,25 @@ func buildClients(configAPI, deployAPI apiPair) (*operatorClients, error) {
 		apiextensionsClient:  apiextensionsClient,
 		operatorClient:       operatorClient,
 
-		routesClient: routesClient,
-		policyClient: policyClient,
+		routesClient:     routesClient,
+		routesJSONClient: routesJSONClient,
+		policyClient:     policyClient,
 
 		kubeInformersNamespaced:               kubeInformersNamespaced,
+		operandSecrets:                        operandSecrets,
+		operandConfigMaps:                     operandConfigMaps,
+		operandServices:                       operandServices,
+		operandDeployments:                    operandDeployments,
+		operandReplicaSets:                    operandReplicaSets,
+		operandPDBs:                           operandPDBs,
+		operandServiceAccounts:                operandServiceAccounts,
+		operandRoutes:                         operandRoutes,
+		startOperandInformers:                 startOperandInformers,
+		operandSyncerFactory:                  syncerFactory,
 		kubeInformersManagedNamespaced:        kubeInformersManagedNamespaced,
 		kubeInformersConfigNamespaced:         kubeInformersConfigNamespaced,
 		kubeInformersOperatorConfigNamespaced: kubeInformersOperatorConfigNamespaced,
 		kubeInformersMonitoringNamespaced:     kubeInformersMonitoringNamespaced,
-		routesInformersNamespaced:             routesInformersNamespaced,
 		configInformers:                       configInformers,
 		operatorConfigInformers:               operatorConfigInformers,
 		consoleInformers:                      consoleInformers,

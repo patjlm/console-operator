@@ -10,8 +10,8 @@ import (
 	configv1 "github.com/openshift/api/config/v1"
 	operatorv1 "github.com/openshift/api/operator/v1"
 	fakeconfigclient "github.com/openshift/client-go/config/clientset/versioned/fake"
+	routefake "github.com/openshift/client-go/route/clientset/versioned/fake"
 	"github.com/openshift/console-operator/pkg/api"
-	"github.com/openshift/library-go/pkg/controller/controllercmd"
 	"github.com/openshift/library-go/pkg/controller/factory"
 	"github.com/openshift/library-go/pkg/operator/events"
 	v1helpers "github.com/openshift/library-go/pkg/operator/v1helpers"
@@ -30,14 +30,11 @@ func TestGetResourceSyncerInformersCacheSync(t *testing.T) {
 		nil,
 	)
 	recorder := events.NewInMemoryRecorder("test", clocktesting.NewFakePassiveClock(time.Now()))
-	controllerCtx := &controllercmd.ControllerContext{
-		EventRecorder: recorder,
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	resourceSyncerInformers, _ := getResourceSyncer(controllerCtx, kubeClient, kubeClient, false, operatorClient)
+	resourceSyncerInformers, _ := getResourceSyncer(recorder, kubeClient, kubeClient, false, operatorClient, nil)
 	resourceSyncerInformers.Start(ctx.Done())
 
 	// Verify that ConfigMap and Secret informers for all resource syncer namespaces
@@ -184,15 +181,16 @@ func TestGetResourceSyncerDualModeSyncsAcrossAPIs(t *testing.T) {
 		nil,
 	)
 	recorder := events.NewInMemoryRecorder("test", clocktesting.NewFakePassiveClock(time.Now()))
-	controllerCtx := &controllercmd.ControllerContext{
-		EventRecorder: recorder,
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	resourceSyncerInformers, resourceSyncer := getResourceSyncer(controllerCtx, configKubeClient, deployKubeClient, true, operatorClient)
+	operandInformers := newDualModeOperandInformers(deployKubeClient, routefake.NewSimpleClientset(), nil)
+	resourceSyncerInformers, resourceSyncer := getResourceSyncer(recorder, configKubeClient, deployKubeClient, true, operatorClient, operandInformers.syncerFactory)
 	resourceSyncerInformers.Start(ctx.Done())
+	// the shim's Start is a no-op (the operator's start list owns the
+	// underlying informers), so the test starts them itself
+	operandInformers.start(ctx.Done())
 
 	// wait for the informer caches backing the sync rules to populate
 	err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (done bool, err error) {

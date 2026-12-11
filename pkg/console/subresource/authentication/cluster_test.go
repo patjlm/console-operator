@@ -127,3 +127,37 @@ func TestGetOIDCOCLoginCommand(t *testing.T) {
 		})
 	}
 }
+
+// TestGetOIDCClientConfigIdentityNamespaceIsPinned asserts the OIDC client
+// lookup stays pinned to the openshift-console identity namespace even when
+// the operand namespace is parameterized: the bridge's guest identity does
+// not follow the operand namespace.
+func TestGetOIDCClientConfigIdentityNamespaceIsPinned(t *testing.T) {
+	t.Cleanup(func() { api.SetOperandNamespace("") })
+	api.SetOperandNamespace("clusters-example")
+
+	if api.OperandNamespace() == api.ConfigClusterConsoleNamespace {
+		t.Fatal("test requires a parameterized operand namespace")
+	}
+
+	authConfig := &config.Authentication{
+		Spec: config.AuthenticationSpec{
+			OIDCProviders: []config.OIDCProvider{{
+				OIDCClients: []config.OIDCClientConfig{{
+					ComponentNamespace: "openshift-console",
+					ComponentName:      "cli",
+					ClientID:           "cli-client-id",
+				}},
+			}},
+		},
+	}
+
+	// the identity lookup must still find the openshift-console-registered client
+	_, clientConfig := GetOIDCClientConfig(authConfig, api.ConfigClusterConsoleNamespace, api.CLIOIDCClientComponentName)
+	if clientConfig == nil {
+		t.Fatal("expected the openshift-console-registered CLI OIDC client to be found")
+	}
+	if clientConfig.ClientID != "cli-client-id" {
+		t.Errorf("expected clientID cli-client-id, got %q", clientConfig.ClientID)
+	}
+}

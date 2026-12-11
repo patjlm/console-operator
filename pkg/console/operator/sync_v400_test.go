@@ -923,6 +923,7 @@ func (in syncDeploymentInputs) callSyncDeployment(co *consoleOperator, recorder 
 		in.servingCertSecret,
 		in.proxyConfig,
 		in.infrastructureConfig,
+		nil,
 		recorder,
 	)
 }

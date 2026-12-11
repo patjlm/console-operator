@@ -33,6 +33,7 @@ import (
 
 	"github.com/openshift/console-operator/pkg/api"
 	"github.com/openshift/console-operator/pkg/console/controllers/util"
+	"github.com/openshift/console-operator/pkg/console/placement"
 	"github.com/openshift/console-operator/pkg/console/status"
 	oauthsub "github.com/openshift/console-operator/pkg/console/subresource/oauthclient"
 	routesub "github.com/openshift/console-operator/pkg/console/subresource/route"
@@ -60,6 +61,9 @@ type oauthClientsController struct {
 	infrastructureConfigLister  configv1lister.InfrastructureLister
 	clusterVersionLister        configv1lister.ClusterVersionLister
 	targetNSSecretsLister       corev1listers.SecretLister
+
+	// placement mode (nil leaves the default behavior unchanged)
+	placement *placement.Options
 }
 
 func NewOAuthClientsController(
@@ -73,11 +77,14 @@ func NewOAuthClientsController(
 	clusterVersionInformer configv1informers.ClusterVersionInformer,
 	targetNSsecretsInformer corev1informers.SecretInformer,
 	oauthClientSwitchedInformer *util.InformerWithSwitch,
+	// placement mode (nil leaves the default behavior unchanged)
+	placementOpts *placement.Options,
 	recorder events.Recorder,
 ) factory.Controller {
 	c := oauthClientsController{
 		oauthClient:    oauthClient.OauthV1(),
 		operatorClient: operatorClient,
+		placement:      placementOpts,
 
 		oauthClientLister:           oauthClientSwitchedInformer.Lister(),
 		oauthClientSwitchedInformer: oauthClientSwitchedInformer,
@@ -140,6 +147,9 @@ func (c *oauthClientsController) sync(ctx context.Context, controllerContext fac
 	if err != nil {
 		return err
 	}
+	// placement mode: componentRoutes stripped, so no redirect URIs are
+	// derived from guest custom domains
+	ingressConfig, _ = placement.ClampIngress(ingressConfig, c.placement)
 
 	var consoleURL *url.URL
 
@@ -182,7 +192,7 @@ func (c *oauthClientsController) sync(ctx context.Context, controllerContext fac
 		return statusHandler.FlushAndReturn(ctx, fmt.Errorf("timed out waiting for OAuthClients cache sync"))
 	}
 
-	clientSecret, err := c.targetNSSecretsLister.Secrets(api.TargetNamespace).Get("console-oauth-config")
+	clientSecret, err := c.targetNSSecretsLister.Secrets(api.OperandNamespace()).Get("console-oauth-config")
 	if err != nil {
 		return err
 	}
@@ -201,10 +211,13 @@ func (c *oauthClientsController) sync(ctx context.Context, controllerContext fac
 // determining the operator's management state
 // TODO: extract this logic to where it can be used for all controllers
 func (c *oauthClientsController) handleManaged(ctx context.Context) (bool, error) {
-	operatorSpec, _, _, err := c.operatorClient.GetOperatorState()
+	// read through the console operator lister (not the generic operator
+	// client) so the placement-mode sanitizing wrapper is honored
+	operatorConfig, err := c.consoleOperatorLister.Get(api.ConfigResourceName)
 	if err != nil {
 		return false, fmt.Errorf("failed to retrieve operator config: %w", err)
 	}
+	operatorSpec := &operatorConfig.Spec
 
 	switch managementState := operatorSpec.ManagementState; managementState {
 	case operatorv1.Managed:

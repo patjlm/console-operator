@@ -2,6 +2,7 @@ package consoleserver
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/go-test/deep"
@@ -1941,5 +1942,76 @@ func TestBuildCapabilities(t *testing.T) {
 				t.Errorf("Expected capabilities don't match: %v", diff)
 			}
 		})
+	}
+}
+
+func TestPlacementModeClientSecretFileFollowsOperandSecret(t *testing.T) {
+	// the config's clientSecretFile is keyed on the same single check as
+	// the deployment's /var/oauth-config volume: whether the operand
+	// console-oauth-config secret exists. The authType alone must not
+	// decide it — an oidc authType with a still-missing secret would emit
+	// a config referencing a file whose volume is absent (a crash-looping
+	// bridge).
+	oidcWithoutClient := &configv1.Authentication{
+		Spec: configv1.AuthenticationSpec{
+			Type: configv1.AuthenticationTypeOIDC,
+			OIDCProviders: []configv1.OIDCProvider{
+				{Name: "fake", Issuer: configv1.TokenIssuer{URL: "https://issuer.example.com", Audiences: []configv1.TokenAudience{"aud"}}},
+			},
+		},
+	}
+
+	// authType disabled and the secret missing: no clientSecretFile
+	b := &ConsoleServerCLIConfigBuilder{}
+	out, err := b.PlacementMode(true).OAuthClientSecretMissing(true).AuthConfig(oidcWithoutClient, "https://api.example.com").ConfigYAML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "clientSecretFile") {
+		t.Errorf("expected no clientSecretFile with the operand secret missing:\n%s", out)
+	}
+
+	// the client registered but the runtime credential still missing:
+	// authentication is rendered DISABLED (the bridge runs, login
+	// disabled) — never oidc without a credential, which the bridge would
+	// reject at startup and crash-loop on
+	withClient := oidcWithoutClient.DeepCopy()
+	withClient.Spec.OIDCProviders[0].OIDCClients = []configv1.OIDCClientConfig{
+		{ComponentNamespace: "openshift-console", ComponentName: "console", ClientID: "console-client"},
+	}
+	b = &ConsoleServerCLIConfigBuilder{}
+	out, err = b.PlacementMode(true).OAuthClientSecretMissing(true).AuthConfig(withClient, "https://api.example.com").ConfigYAML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "authType: disabled") {
+		t.Errorf("expected authType disabled while the credential is missing:\n%s", out)
+	}
+	if strings.Contains(string(out), "clientSecretFile") {
+		t.Errorf("expected no clientSecretFile while the credential is missing:\n%s", out)
+	}
+	if strings.Contains(string(out), "clientID: console-client") {
+		t.Errorf("expected no clientID while the credential is missing:\n%s", out)
+	}
+
+	// the secret present: the file is referenced regardless of authType
+	// (the volume exists, so the bridge can always read it)
+	b = &ConsoleServerCLIConfigBuilder{}
+	out, err = b.PlacementMode(true).OAuthClientSecretMissing(false).AuthConfig(withClient, "https://api.example.com").ConfigYAML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "clientSecretFile: /var/oauth-config/clientSecret") {
+		t.Errorf("expected clientSecretFile with the operand secret present:\n%s", out)
+	}
+
+	// cluster mode keeps the file even with authType disabled
+	b = &ConsoleServerCLIConfigBuilder{}
+	out, err = b.AuthConfig(oidcWithoutClient, "https://api.example.com").ConfigYAML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "clientSecretFile: /var/oauth-config/clientSecret") {
+		t.Errorf("expected clientSecretFile in cluster mode regardless of authType:\n%s", out)
 	}
 }

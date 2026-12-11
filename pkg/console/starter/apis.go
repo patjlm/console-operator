@@ -3,6 +3,7 @@ package starter
 import (
 	// standard lib
 	"fmt"
+	"os"
 
 	// kube
 	"k8s.io/client-go/rest"
@@ -10,12 +11,15 @@ import (
 	// openshift
 	"github.com/openshift/library-go/pkg/config/client"
 	"github.com/openshift/library-go/pkg/controller/controllercmd"
+
+	"github.com/openshift/console-operator/pkg/console/placement"
 )
 
 // DualAPIOptions carries the kubeconfig paths for the two APIs the operator
-// can be split across. Empty values keep the in-cluster configuration from
-// the controller context, which makes both APIs the local cluster and leaves
-// the default single-cluster behavior unchanged.
+// can be split across, plus the operand namespace parameterization. Empty
+// values keep the in-cluster configuration from the controller context,
+// which makes both APIs the local cluster and leaves the default
+// single-cluster behavior unchanged.
 type DualAPIOptions struct {
 	// ConfigKubeconfig is a kubeconfig file for the API serving custom
 	// resources and cluster configuration. Empty means in-cluster.
@@ -23,6 +27,15 @@ type DualAPIOptions struct {
 	// DeploymentKubeconfig is a kubeconfig file for the API receiving the
 	// operand workloads. Empty means in-cluster.
 	DeploymentKubeconfig string
+	// OperandNamespace is the deployment-API namespace receiving the operand
+	// workloads. Empty falls back to the OPERAND_NAMESPACE env var (set by
+	// deployers via the downward API to land the operand in the operator's
+	// own namespace), then to the openshift-console constant.
+	OperandNamespace string
+	// Placement carries the control-plane placement mode options; see the
+	// placement package. Mode "cluster" (the zero value) leaves the default
+	// behavior unchanged.
+	Placement placement.Options
 }
 
 // apiPair holds the JSON and protobuf REST configs for one API side (config
@@ -73,4 +86,16 @@ func resolveAPI(controllerContext *controllercmd.ControllerContext, kubeconfigPa
 	protoCfg.AcceptContentTypes = "application/vnd.kubernetes.protobuf,application/json"
 	protoCfg.ContentType = "application/vnd.kubernetes.protobuf"
 	return apiPair{json: cfg, proto: protoCfg}, nil
+}
+
+// resolveOperandNamespace resolves the operand namespace: an explicit flag
+// value wins, then the OPERAND_NAMESPACE env var (deployers set it via the
+// downward API fieldRef metadata.namespace, so on a hosted control plane the
+// operand lands in the operator's own HCP namespace with no flag at all),
+// then the empty string, which keeps the openshift-console constant.
+func resolveOperandNamespace(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv("OPERAND_NAMESPACE")
 }

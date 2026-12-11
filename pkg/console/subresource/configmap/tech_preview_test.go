@@ -58,11 +58,13 @@ func TestTechPreviewEnabled(t *testing.T) {
 				map[string]string{},          // telemetryConfig
 				"console.test.cluster",       // consoleHost
 				tt.args.techPreviewEnabled,
-				false,      // olmLifecycleMetadataEnabled
-				nil,        // additionalHosts
-				"",         // tlsMinVersion - empty for legacy tests
-				[]string{}, // tlsCiphers
-				nil,        // tlsGroups
+				false,            // olmLifecycleMetadataEnabled
+				nil,              // additionalHosts
+				"",               // tlsMinVersion - empty for legacy tests
+				[]string{},       // tlsCiphers
+				nil,              // tlsGroups
+				nil,              // placement - default (non-placement) behavior
+				&corev1.Secret{}, // operand OAuth client secret exists
 			)
 
 			if err != nil {
@@ -128,10 +130,12 @@ func TestOLMLifecycleMetadataEnabled(t *testing.T) {
 				"console.test.cluster",       // consoleHost
 				false,                        // techPreviewEnabled
 				tt.args.olmLifecycleMetadataEnabled,
-				nil,        // additionalHosts
-				"",         // tlsMinVersion - empty for legacy tests
-				[]string{}, // tlsCiphers
-				nil,        // tlsGroups
+				nil,              // additionalHosts
+				"",               // tlsMinVersion - empty for legacy tests
+				[]string{},       // tlsCiphers
+				nil,              // tlsGroups
+				nil,              // placement - default (non-placement) behavior
+				&corev1.Secret{}, // operand OAuth client secret exists
 			)
 
 			if err != nil {

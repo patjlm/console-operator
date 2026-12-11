@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/openshift/console-operator/bindata"
 	"github.com/openshift/console-operator/pkg/api"
+	"github.com/openshift/console-operator/pkg/console/placement"
 )
 
 const AdditionalRouteLabel = "console.openshift.io/additional-route"
@@ -59,7 +61,7 @@ type RouteControllerSpec struct {
 
 func getComponentRouteSpec(ingressConfig *configv1.Ingress, componentName string) *configv1.ComponentRouteSpec {
 	for i, componentRoute := range ingressConfig.Spec.ComponentRoutes {
-		if componentRoute.Name == componentName && componentRoute.Namespace == api.OpenShiftConsoleNamespace {
+		if componentRoute.Name == componentName && componentRoute.Namespace == api.OperandNamespace() {
 			return ingressConfig.Spec.ComponentRoutes[i].DeepCopy()
 		}
 	}
@@ -68,7 +70,7 @@ func getComponentRouteSpec(ingressConfig *configv1.Ingress, componentName string
 
 func getComponentRouteStatus(ingressConfig *configv1.Ingress, componentName string) *configv1.ComponentRouteStatus {
 	for i, componentRoute := range ingressConfig.Status.ComponentRoutes {
-		if componentRoute.Name == componentName && componentRoute.Namespace == api.OpenShiftConsoleNamespace {
+		if componentRoute.Name == componentName && componentRoute.Namespace == api.OperandNamespace() {
 			return ingressConfig.Status.ComponentRoutes[i].DeepCopy()
 		}
 	}
@@ -174,6 +176,9 @@ func (rc *RouteConfig) GetDomain() string {
 // created custom route should be pointing to the `console` service.
 func (rc *RouteConfig) DefaultRoute(tlsConfig *CustomTLSCert, ingressConfig *configv1.Ingress) *routev1.Route {
 	route := resourceread.ReadRouteV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/routes/%s-route.yaml", rc.routeName)))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	route.Namespace = api.OperandNamespace()
 	route.Spec.Host = GetDefaultRouteHost(rc.routeName, ingressConfig)
 	setTLS(tlsConfig, route)
 	return route
@@ -181,9 +186,86 @@ func (rc *RouteConfig) DefaultRoute(tlsConfig *CustomTLSCert, ingressConfig *con
 
 func (rc *RouteConfig) CustomRoute(tlsConfig *CustomTLSCert, routeName string) *routev1.Route {
 	route := resourceread.ReadRouteV1OrDie(bindata.MustAsset(fmt.Sprintf("assets/routes/%s-custom-route.yaml", rc.routeName)))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	route.Namespace = api.OperandNamespace()
 	route.Spec.Host = rc.customRoute.Hostname
 	setTLS(tlsConfig, route)
 	return route
+}
+
+// PlacementConsoleCustomRoute returns the custom console Route the
+// operator manages in control-plane placement mode: upstream's two-route
+// model — upstream's name (console-custom), upstream's manifest
+// (console-custom-route.yaml, targeting the console Service's https
+// port), created while a custom hostname is active and DELETED on
+// reversion (see the placement route controller). The DEFAULT console
+// Route is platform-owned in placement (CPO creates and manages it,
+// targeting the operator's Services); the operator never writes it.
+// The hypershift-specific settings — the TLS termination policy and any
+// annotations the HCP router needs — come from the CPO-rendered
+// customRoutes contract in the scheduling template
+// (placement.CustomRoutes), not from the operator. No owner references
+// are set: the operand is applied to the deployment cluster, which does
+// not host the Console CR. The route-visibility label is set by the
+// placement route controller at creation.
+func PlacementConsoleCustomRoute(hostname string, customRoutes *placement.CustomRoutes) *routev1.Route {
+	route := resourceread.ReadRouteV1OrDie(bindata.MustAsset("assets/routes/console-custom-route.yaml"))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	route.Namespace = api.OperandNamespace()
+	route.Spec.Host = hostname
+	applyCustomRouteSettings(route, customRoutes.Name, customRoutes)
+	return route
+}
+
+// PlacementDownloadsCustomRoute is the downloads-side counterpart:
+// upstream's downloads-custom manifest with the placement target port —
+// 8443 by number, because the Service's port name follows the TLS
+// sidecar's presence while the port does not — and the CPO-rendered
+// customRoutes settings (see PlacementConsoleCustomRoute). The DEFAULT
+// downloads Route is platform-owned in placement; the operator manages
+// only this custom one.
+func PlacementDownloadsCustomRoute(hostname string, customRoutes *placement.CustomRoutes) *routev1.Route {
+	route := resourceread.ReadRouteV1OrDie(bindata.MustAsset("assets/routes/downloads-custom-route.yaml"))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	route.Namespace = api.OperandNamespace()
+	route.Spec.Host = hostname
+	// passthrough routing reaches the operand's own TLS listener; the
+	// Service's https port is 8443 in placement mode whatever its name
+	route.Spec.Port = &routev1.RoutePort{
+		TargetPort: intstr.FromInt32(api.ConsoleContainerTargetPort),
+	}
+	applyCustomRouteSettings(route, customRoutes.DownloadsName, customRoutes)
+	return route
+}
+
+// applyCustomRouteSettings writes the CPO-rendered customRoutes contract
+// onto a required custom Route, verbatim: the rendered NAME, the TLS
+// termination policy (the manifest's cluster-mode termination is replaced
+// — TLS terminates at the operand from the carried certificate) and the
+// contract LABELS (the complete hypershift label set — router admission
+// plus the external-dns exclusion — merged over the manifest's app label
+// so a Route built here is created already-admittable). A nil contract
+// leaves the manifest values: the placement route controller fails closed
+// before building, so nil never reaches an applied Route in practice.
+func applyCustomRouteSettings(route *routev1.Route, name string, customRoutes *placement.CustomRoutes) {
+	if customRoutes == nil {
+		return
+	}
+	if name != "" {
+		route.Name = name
+	}
+	route.Spec.TLS = &routev1.TLSConfig{
+		Termination: routev1.TLSTerminationType(customRoutes.TLSTermination),
+	}
+	for k, v := range customRoutes.Labels {
+		if route.Labels == nil {
+			route.Labels = map[string]string{}
+		}
+		route.Labels[k] = v
+	}
 }
 
 func (rc *RouteConfig) UnsetTLS() {
@@ -192,7 +274,7 @@ func (rc *RouteConfig) UnsetTLS() {
 }
 
 func GetDefaultRouteHost(routeName string, ingressConfig *configv1.Ingress) string {
-	return fmt.Sprintf("%s-%s.%s", routeName, api.OpenShiftConsoleNamespace, ingressConfig.Spec.Domain)
+	return fmt.Sprintf("%s-%s.%s", routeName, api.OperandNamespace(), ingressConfig.Spec.Domain)
 }
 
 func ApplyRoute(client routeclient.RoutesGetter, required *routev1.Route) (*routev1.Route, bool, error) {
@@ -272,7 +354,7 @@ func ApplyAdditionalRoute(ctx context.Context, client routeclient.RoutesGetter, 
 }
 
 func GetActiveRouteInfo(routeClient routev1listers.RouteLister, activeRouteName string) (route *routev1.Route, routeURL *url.URL, reason string, err error) {
-	route, routeErr := routeClient.Routes(api.TargetNamespace).Get(activeRouteName)
+	route, routeErr := routeClient.Routes(api.OperandNamespace()).Get(activeRouteName)
 	if routeErr != nil {
 		return nil, nil, "FailedGet", routeErr
 	}
@@ -365,7 +447,7 @@ var knownConsoleRouteNames = map[string]struct{}{
 func GetAdditionalComponentRouteSpecs(ingressConfig *configv1.Ingress) []configv1.ComponentRouteSpec {
 	var additional []configv1.ComponentRouteSpec
 	for _, cr := range ingressConfig.Spec.ComponentRoutes {
-		if cr.Namespace != api.OpenShiftConsoleNamespace {
+		if cr.Namespace != api.OperandNamespace() {
 			continue
 		}
 		if _, known := knownConsoleRouteNames[string(cr.Name)]; known {
@@ -383,7 +465,7 @@ func GetComponentRouteSpecsByPrefix(ingressConfig *configv1.Ingress, routeName s
 	customName := GetCustomRouteName(routeName)
 	var specs []configv1.ComponentRouteSpec
 	for _, cr := range ingressConfig.Spec.ComponentRoutes {
-		if cr.Namespace != api.OpenShiftConsoleNamespace {
+		if cr.Namespace != api.OperandNamespace() {
 			continue
 		}
 		if !strings.HasPrefix(string(cr.Name), routeName) {
@@ -408,6 +490,9 @@ func GetAdditionalRouteHostnames(ingressConfig *configv1.Ingress) []string {
 
 func MakeAdditionalRoute(spec configv1.ComponentRouteSpec, customTLSCert *CustomTLSCert) *routev1.Route {
 	route := resourceread.ReadRouteV1OrDie(bindata.MustAsset("assets/routes/console-route.yaml"))
+	// the manifest carries the default operand namespace; follow the
+	// parameterized one
+	route.Namespace = api.OperandNamespace()
 	route.Name = string(spec.Name)
 	route.Spec.Host = string(spec.Hostname)
 	if route.Labels == nil {

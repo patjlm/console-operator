@@ -59,6 +59,34 @@ func ResetSessionSecretKeysIfNeeded(secret *corev1.Secret) bool {
 	return changed
 }
 
+// SeedPreviousSessionKeys copies the current session keys into the
+// previous-key slots when those are absent, so the mounted secret always
+// carries the current + previous key pairs the bridge reads from
+// /var/session-secret. A secret that has never rotated has no previous
+// keys (see ResetSessionSecretKeysIfNeeded), and the bridge then logs
+// "ignoring previous session keys" on every start. Seeding with the
+// current values is a no-op for cookie decoding (the pairs are equal
+// until the first real rotation moves the current keys over) and keeps
+// graceful rotation working: a later regeneration overwrites the
+// previous slots with the outgoing current keys as usual.
+// Returns whether anything changed.
+func SeedPreviousSessionKeys(secret *corev1.Secret) bool {
+	if secret.Data == nil {
+		secret.Data = map[string][]byte{}
+	}
+
+	var changed bool
+	if len(secret.Data["previousSessionEncryptionKey"]) == 0 && len(secret.Data["sessionEncryptionKey"]) > 0 {
+		secret.Data["previousSessionEncryptionKey"] = secret.Data["sessionEncryptionKey"]
+		changed = true
+	}
+	if len(secret.Data["previousSessionAuthenticationKey"]) == 0 && len(secret.Data["sessionAuthenticationKey"]) > 0 {
+		secret.Data["previousSessionAuthenticationKey"] = secret.Data["sessionAuthenticationKey"]
+		changed = true
+	}
+	return changed
+}
+
 // needs to be in lib-go
 func randomBytes(size int) []byte {
 	b := make([]byte, size)

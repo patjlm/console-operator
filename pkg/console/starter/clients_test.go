@@ -29,6 +29,16 @@ var listKinds = map[string]string{
 	"configmaps": "ConfigMapList",
 	"secrets":    "SecretList",
 	"routes":     "RouteList",
+	// the dual-mode operand informers list these from the deployment API
+	// alongside the ones the wiring assertions wait on
+	"services":             "ServiceList",
+	"serviceaccounts":      "ServiceAccountList",
+	"deployments":          "DeploymentList",
+	"replicasets":          "ReplicaSetList",
+	"poddisruptionbudgets": "PodDisruptionBudgetList",
+	// pods: the dual-mode event recorder resolves the operator pod's
+	// controller reference before anchoring its first event
+	"pods": "PodList",
 }
 
 // fakeAPIServer is a minimal HTTP server standing in for one API server. It
@@ -53,6 +63,19 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 		if segments[0] == "apis" {
 			apiVersion = segments[1] + "/" + segments[2]
 		}
+
+		// creates come from the event recorders' sinks; the body is opaque
+		// (protobuf on the deployment client), only the path is asserted
+		if r.Method == "POST" {
+			s.mu.Lock()
+			s.requested[r.URL.Path]++
+			s.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"kind":"Event","apiVersion":"v1","metadata":{"name":"fake","namespace":"fake"}}`)
+			return
+		}
+
 		kind := listKinds[segments[len(segments)-1]]
 		if kind == "" {
 			s.t.Fatalf("unexpected request path %q", r.URL.Path)
@@ -109,7 +132,7 @@ func TestBuildClientsSingleModeAliasesKubeClients(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	cl, err := buildClients(configAPI, deployAPI)
+	cl, err := buildClients(configAPI, deployAPI, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -141,7 +164,7 @@ func TestBuildClientsWiring(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	cl, err := buildClients(configAPI, deployAPI)
+	cl, err := buildClients(configAPI, deployAPI, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -192,13 +215,17 @@ func TestBuildClientsWiring(t *testing.T) {
 		wantServer   *fakeAPIServer
 	}{
 		{
-			name: "kubeInformersNamespaced",
+			// in dual mode the operand ConfigMaps informer is the standard
+			// namespace-scoped one built by newDualModeOperandInformers
+			// (the kubeInformersNamespaced factory is single-mode only and
+			// stays nil here)
+			name: "operandConfigMaps",
 			start: func() {
-				cl.kubeInformersNamespaced.Core().V1().ConfigMaps().Informer()
-				cl.kubeInformersNamespaced.Start(stopCh)
+				cl.operandConfigMaps.Informer()
+				cl.startOperandInformers(stopCh)
 			},
 			hasSynced: func() bool {
-				return cl.kubeInformersNamespaced.Core().V1().ConfigMaps().Informer().HasSynced()
+				return cl.operandConfigMaps.Informer().HasSynced()
 			},
 			wantListPath: "/api/v1/namespaces/openshift-console/configmaps",
 			wantServer:   deployServer,
@@ -228,13 +255,15 @@ func TestBuildClientsWiring(t *testing.T) {
 			wantServer:   configServer,
 		},
 		{
-			name: "routesInformersNamespaced",
+			// the operand Routes informer lists through the JSON route
+			// client (a CRD-backed route API cannot decode protobuf)
+			name: "operandRoutes",
 			start: func() {
-				cl.routesInformersNamespaced.Route().V1().Routes().Informer()
-				cl.routesInformersNamespaced.Start(stopCh)
+				cl.operandRoutes.Informer()
+				cl.startOperandInformers(stopCh)
 			},
 			hasSynced: func() bool {
-				return cl.routesInformersNamespaced.Route().V1().Routes().Informer().HasSynced()
+				return cl.operandRoutes.Informer().HasSynced()
 			},
 			wantListPath: "/apis/route.openshift.io/v1/namespaces/openshift-console/routes",
 			wantServer:   deployServer,
